@@ -79,7 +79,8 @@ const URL = "http://fake.invalid:9000";
 
 // ── A mirror of 60 vouchers over 6 days (10 a day), and the same list as Tally holds ─────
 interface Row { company: string; guid: string; voucher_type: string; voucher_number: string; date: string; party_ledger_name: string; ledger_entries: any[]; alter_id: number }
-const gid = (n: number) => `ZZ-GUID-${String(n).padStart(3, "0")}`;
+const gid = (n: number) => `353d02e0-63aa-11d7-8d44-d4bc1970ad56-${n.toString(16).padStart(8, "0")}`;
+const oldGid = (i: number) => `353d02e0-63aa-11d7-8d44-d4bc1970ad56-ffff000${i}`;
 const dayOf = (n: number) => `2026-11-${String(1 + Math.floor((n - 1) / 10)).padStart(2, "0")}`;
 const mkRows = (count = 60): Row[] => Array.from({ length: count }, (_, i) => i + 1).map((n) => ({
   company: CO, guid: gid(n), voucher_type: n % 2 ? "Payment" : "Sales", voucher_number: `${n}/26-27`, date: dayOf(n),
@@ -251,7 +252,7 @@ async function main(): Promise<void> {
   }
   {
     // mirror rows outside the dates Tally's list covers are never touched, even though Tally's list does not hold them
-    const rows = mkRows().concat(Array.from({ length: 5 }, (_, i) => ({ ...mkRows()[0], guid: `ZZ-OLD-${i}`, date: "2026-03-15", voucher_number: `old${i}` })));
+    const rows = mkRows().concat(Array.from({ length: 5 }, (_, i) => ({ ...mkRows()[0], guid: oldGid(i), date: "2026-03-15", voucher_number: `old${i}` })));
     const f = fake({ rows, list: tallyListOf(mkRows(), GONE2) });
     const r = await dc.runDeletionCheck(f.deps);
     ok("five old mirror rows from March (outside Tally's list dates): not compared, not pruned; only the two gone ones are", r.state === "pruned" && r.removed.join() === GONE2.join() && r.mirrored === 60, `${r.removed.join()} / ${r.mirrored}`);
@@ -273,6 +274,8 @@ async function main(): Promise<void> {
   class FakeDb {
     vouchers: Row[];
     signals: any[] = []; events: any[] = []; rpcs: any[] = []; cleanups = 0; inserts: string[] = []; deletesDirect = 0; failReads = false;
+    /** A writer that gets in between the prune's read of the day and its delete (finding 1): runs once, just before the delete is applied. */
+    beforeDelete: (() => void) | null = null;
     constructor(rows: Row[]) { this.vouchers = rows.map((r) => ({ ...r })); }
     from(table: string): any {
       const db = this;
@@ -305,6 +308,7 @@ async function main(): Promise<void> {
     // migration 047's own rules
     async rpc(name: string, a: any): Promise<{ data: any; error: any }> {
       this.rpcs.push({ name, a });
+      if (name === "delete_voucher_orphans_for_days" && this.beforeDelete) { const h = this.beforeDelete; this.beforeDelete = null; h(); }
       if (name === "cleanup_orphan_voucher_entries") { this.cleanups++; return { data: 0, error: null }; }
       if (name !== "delete_voucher_orphans_for_days") return { data: null, error: { message: `fake database: unexpected rpc ${name}` } };
       const days: string[] = a.p_days, valid: string[] = a.p_valid_guids ?? [];
@@ -321,8 +325,11 @@ async function main(): Promise<void> {
     }
   }
 
-  const COMPANY_REPLY = (vch: number, name = CO) => `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION><COMPANY NAME="${name}"><NAME TYPE="String">${name}</NAME><ALTVCHID TYPE="Number">${vch}</ALTVCHID></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>`;
-  const LIST_REPLY = (rows: Row[]) => `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>${rows.map((r) => `<VOUCHER><GUID>${r.guid}</GUID><DATE>${r.date.replace(/-/g, "")}</DATE><ALTERID>${r.alter_id}</ALTERID><VOUCHERTYPENAME>${r.voucher_type}</VOUCHERTYPENAME></VOUCHER>`).join("")}</COLLECTION></DATA></BODY></ENVELOPE>`;
+  const xmlEsc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const COMPANY_REPLY = (vch: number, name = CO) => `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION><COMPANY NAME="${xmlEsc(name)}"><NAME TYPE="String">${xmlEsc(name)}</NAME><ALTVCHID TYPE="Number">${vch}</ALTVCHID></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>`;
+  const LIST_REPLY = (rows: Row[]) => "<ENVELOPE>\r\n <HEADER>\r\n  <VERSION>1</VERSION>\r\n  <STATUS>1</STATUS>\r\n </HEADER>\r\n <BODY>\r\n  <DESC>\r\n   <CMPINFO>\r\n    <COMPANY>0</COMPANY>\r\n    <VOUCHERTYPE>38</VOUCHERTYPE>\r\n   </CMPINFO>\r\n  </DESC>\r\n  <DATA>\r\n   <COLLECTION>\r\n"
+    + rows.map((r) => `    <VOUCHER REMOTEID="${r.guid}" VCHKEY="${r.guid.slice(0, 36)}-0000b4c2:00000008" VCHTYPE="${xmlEsc(r.voucher_type)}" OBJVIEW="Invoice Voucher View">\r\n     <DATE TYPE="Date">${r.date.replace(/-/g, "")}</DATE>\r\n     <GUID>${r.guid}</GUID>\r\n     <VOUCHERTYPENAME>${xmlEsc(r.voucher_type)}</VOUCHERTYPENAME>\r\n     <ALTERID TYPE="Number"> ${r.alter_id}</ALTERID>\r\n    </VOUCHER>\r\n`).join("")
+    + "   </COLLECTION>\r\n  </DATA>\r\n </BODY>\r\n</ENVELOPE>";
   interface TallyState { rows: Row[]; vch: number; name: string; sent: string[]; failList: boolean; bumpOnList: boolean }
   const installTally = (st: TallyState) => tallyMock.installMock(async (_u, xml) => {
     st.sent.push(xml);
@@ -340,7 +347,7 @@ async function main(): Promise<void> {
   quiet();
   {
     const all = mkRows();
-    const old = Array.from({ length: 5 }, (_, i) => ({ ...all[0], guid: `ZZ-OLD-${i}`, date: "2026-03-15", voucher_number: `old${i}` }));
+    const old = Array.from({ length: 5 }, (_, i) => ({ ...all[0], guid: oldGid(i), date: "2026-03-15", voucher_number: `old${i}` }));
     const db = new FakeDb([...all, ...old]);
     const before = JSON.stringify(db.vouchers.filter((v) => !GONE2.includes(v.guid)));
     const st: TallyState = { rows: all.filter((r) => !GONE2.includes(r.guid)), vch: 700, name: CO, sent: [], failList: false, bumpOnList: false };
@@ -450,7 +457,7 @@ async function main(): Promise<void> {
         if (hold) await new Promise<void>((r) => { gate = r; });
         inFlight--;
         const s = states[Math.min(runs.length - 1, states.length - 1)] ?? "ok";
-        return { state: s, reason: s === "ok" ? null : "scripted", listed: 0, mirrored: 0, missing: 0, lines: [], removed: s === "pruned" ? ["g"] : [], held: [] };
+        return { state: s, reason: s === "ok" ? null : "scripted", listed: 0, mirrored: 0, missing: 0, lines: [], removed: s === "pruned" ? ["g"] : [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0 };
       },
       busy: o.busy ?? (() => false), active: o.active, log: (l) => logs.push(l), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     }, { ...OPTS, ...(o.opts ?? {}) });
@@ -462,8 +469,8 @@ async function main(): Promise<void> {
     ok("after a counter-triggered scan: one run, at once", r.runs.length === 1 && r.c.status.lastState === "ok");
     r.c.request("scan"); await flush();
     ok("a second scan 0 s later: held back by the minimum gap, not run twice back to back", r.runs.length === 1);
-    await r.clock.advance(25_000);
-    ok("it runs after the gap (20 s)", r.runs.length === 2, `${r.runs.length}`);
+    await r.clock.advance(65_000);
+    ok("it runs after the gap (60 s)", r.runs.length === 2, `${r.runs.length}`);
     r.c.stop();
   }
   {
@@ -615,10 +622,239 @@ async function main(): Promise<void> {
     ok("nothing in it can write to Tally (no Import, no push)", !/Import|safePush|voucherPusher/.test(src));
     ok("the real prune passes no force flag of its own", !/p_force/.test(readFileSync(join(here, "..", "src", "services", "deletionCheck.ts"), "utf8")));
     const index = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
-    ok("index.ts starts it only through startDeletionCheck, which returns unless DELETION_CHECK=on", /function startDeletionCheck\(\)[\s\S]{0,200}if \(!deletionCheckOn\(\)\)[\s\S]{0,160}return;/.test(index));
-    ok("its busy flag is the watcher's (isTallyBusy, the old mirror scan, the primary loops)", /deletion = new DeletionChecker\(\{[\s\S]{0,260}isTallyBusy\(\) \|\| realtime\.isBusy\(\) \|\| !!primary\?\.isBusy\(\)/.test(index));
+    ok("index.ts starts it only through startDeletionCheck, which returns unless DELETION_CHECK is on or dryrun", /function startDeletionCheck\(\)[\s\S]{0,200}if \(mode === "off"\)[\s\S]{0,160}return;/.test(index));
+    ok("its busy flag is the watcher's (isTallyBusy, the old mirror scan, the primary loops)", /deletion = new DeletionChecker\(\{[\s\S]{0,520}isTallyBusy\(\) \|\| realtime\.isBusy\(\) \|\| !!primary\?\.isBusy\(\)/.test(index));
     ok("the change watcher module is untouched in what it asks for (still no write, no new request)", cw.changeWatcherOn({}) === false);
   }
+
+  // ═══ 7. The review's findings ═══════════════════════════════════════════════════
+  section("7. REVIEW FIXES: DRY RUN, GUID SHAPE, NO INHERITED FORCE, A WRITER DURING THE PRUNE, THE HELD FLAG, REAL SHAPES");
+  const sink = (): { lines: string[]; log: (l: string) => void } => { const lines: string[] = []; return { lines, log: (l) => { lines.push(l); } }; };
+  const tallyOf = (rows: Row[], extra: Partial<TallyState> = {}): TallyState => ({ rows, vch: 9, name: CO, sent: [], failList: false, bumpOnList: false, ...extra });
+
+  // 5. dry run
+  ok("DELETION_CHECK modes: unset, empty, off, anything else is off; `on`; `dryrun`", ["", "off", "1", "true", "dry", "enabled"].every((v) => dc.deletionCheckMode({ DELETION_CHECK: v }) === "off") && dc.deletionCheckMode({ DELETION_CHECK: " ON " }) === "on" && dc.deletionCheckMode({ DELETION_CHECK: "DryRun" }) === "dryrun" && dc.deletionCheckMode({}) === "off");
+  ok("dryrun is not `on`: deletionCheckOn stays false for it (it never prunes)", !dc.deletionCheckOn({ DELETION_CHECK: "dryrun" }));
+  {
+    const f = fake({ gone: GONE2 });
+    const r = await dc.runDeletionCheck(f.deps, OPTS, "dryrun");
+    ok("dry run, scripted: state dryrun, the prune is never called, nothing removed", r.state === "dryrun" && f.calls.prunes.length === 0 && r.removed.length === 0 && r.lines.length === 0);
+    ok("it says exactly which rows it WOULD remove, by voucher type, and logs each", r.wouldRemove.join("|") === "Payment 3/26-27 deleted in Tally|Payment 25/26-27 deleted in Tally" && r.byType.Payment === 2
+      && f.logs.some((l) => /DRY RUN, nothing removed\. It WOULD remove 2 mirror row\(s\): Payment x2/.test(l)) && f.logs.some((l) => l.includes("DRY RUN would remove: Payment 3/26-27 deleted in Tally (2026-11-01, ZZ TEST PARTY 3)")), f.logs.join(" || "));
+    const g = fake({ gone: GONE2, list: [] });
+    ok("dry run keeps every refusal (an empty list is still refused)", (await dc.runDeletionCheck(g.deps, OPTS, "dryrun")).state === "refused");
+  }
+  quiet();
+  {
+    const all = mkRows(); const db = new FakeDb(all); const before = JSON.stringify(db.vouchers); const lg = sink();
+    installTally(tallyOf(all.filter((r) => !GONE2.includes(r.guid))));
+    const r = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO, lg.log), OPTS, "dryrun");
+    tallyMock.uninstallMock();
+    loud();
+    ok("dry run, real path: the mirror is exactly as it was, no prune call, no signal, no change-list line, no cleanup", r.state === "dryrun" && JSON.stringify(db.vouchers) === before && db.rpcs.length === 0 && db.signals.length === 0 && db.events.length === 0 && db.cleanups === 0);
+    ok("and it names the two with their type", r.wouldRemove.length === 2 && lg.lines.filter((l) => l.startsWith("DRY RUN would remove")).length === 2);
+    quiet();
+  }
+  loud();
+
+  // 3. GUID shape
+  ok("a real Tally GUID has the shape; the synthetic key and a name do not", supa.isRealGuidShape(gid(7)) && supa.isRealGuidShape("353d02e0-63aa-11d7-8d44-d4bc1970ad56-0003c8af")
+    && !supa.isRealGuidShape(`${CO}|Payment|2026-11-02|77|ZZ TEST PARTY 77`) && !supa.isRealGuidShape("ZZ TEST PARTY") && !supa.isRealGuidShape("") && !supa.isRealGuidShape(null));
+  {
+    const synthetic = (i: number): Row => ({ ...mkRows()[0], guid: `${CO}|Payment|2026-11-02|${i}|ZZ TEST PARTY ${i}`, voucher_number: String(i), date: "2026-11-02" });
+    const rows = mkRows().concat([1, 2, 3, 4].map(synthetic));
+    const f = fake({ rows, list: tallyListOf(mkRows(), GONE2) });
+    const r = await dc.runDeletionCheck(f.deps);
+    ok("four mirror rows with a synthetic key (never in Tally's list): not compared, not counted, not removed; only the two real ones go", r.state === "pruned" && r.removed.join() === GONE2.join() && r.mirrored === 60 && r.skippedNonGuid === 4 && f.calls.details[0].every((g) => supa.isRealGuidShape(g)), `${r.state} ${r.mirrored} ${r.skippedNonGuid}`);
+    const f2 = fake({ rows: mkRows(60).slice(0, 0).concat([1, 2, 3, 4, 5].map(synthetic)), list: tallyListOf(mkRows()) });
+    const r2 = await dc.runDeletionCheck(f2.deps);
+    ok("a mirror holding only synthetic keys: nothing to compare, nothing pruned", r2.state === "ok" && f2.calls.prunes.length === 0);
+  }
+  quiet();
+  {
+    // the prune itself refuses a synthetic key even if a caller hands it one
+    const all = mkRows(); const syn: Row = { ...all[0], guid: `${CO}|Payment|2026-11-02|77|ZZ TEST PARTY 77`, date: "2026-11-02" };
+    const db = new FakeDb([...all, syn]); const before = JSON.stringify(db.vouchers);
+    const out = await newSync(db).pruneDeletedVouchers(CO, [syn]);
+    loud();
+    ok("SupabaseSync.pruneDeletedVouchers itself never touches a row whose key is not a real GUID (held with the reason, no database call)", out.removed.length === 0 && out.held.length === 1 && /not a real Tally GUID/.test(out.held[0].why) && JSON.stringify(db.vouchers) === before && db.rpcs.length === 0, JSON.stringify(out.held));
+    quiet();
+  }
+  loud();
+
+  // 4. force is never inherited
+  {
+    process.env.MKCP_ALLOW_BIG_PRUNE = "1";
+    quiet();
+    const all = mkRows(); const three = [gid(1), gid(2), gid(3)];
+    const db = new FakeDb(all); const before = JSON.stringify(db.vouchers);
+    installTally(tallyOf(all.filter((r) => !three.includes(r.guid))));
+    const r = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO, () => {}));
+    tallyMock.uninstallMock();
+    // the old path, for contrast: it inherits the operator's override
+    const db2 = new FakeDb(all);
+    await (newSync(db2) as any).deleteVoucherOrphansForDays(CO, ["20261101"], all.slice(5, 10).map((x) => x.guid));
+    loud();
+    delete process.env.MKCP_ALLOW_BIG_PRUNE;
+    ok("MKCP_ALLOW_BIG_PRUNE=1 in the environment: the deletion check still passes force=false, so the guard still holds three gone from a day of ten", r.state === "refused" && r.held.length === 1 && JSON.stringify(db.vouchers) === before && db.rpcs.filter((x) => x.name === "delete_voucher_orphans_for_days").every((x) => x.a.p_force === false));
+    ok("(for contrast, the old sync's own prune, untouched, does inherit the operator's override)", db2.rpcs.some((x) => x.name === "delete_voucher_orphans_for_days" && x.a.p_force === true));
+    quiet();
+  }
+  loud();
+
+  // 1b. a writer between the prune's read of the day and its delete
+  {
+    const all = mkRows(); const target = gid(15);                       // day 2 (rows 11 to 20)
+    const newcomer = (): Row => ({ ...all[0], guid: gid(500), voucher_type: "Sales", voucher_number: "500/26-27", date: "2026-11-02", party_ledger_name: "ZZ TEST PARTY 500", alter_id: 2000 });
+    const errors: string[] = [];
+    quiet();
+    const db = new FakeDb(all);
+    db.beforeDelete = () => { db.vouchers.push(newcomer()); };           // the quick sync / a push write-back lands on the day at the worst moment
+    const rereads: string[] = [];
+    const rereadDay = async (_c: string, day: string) => { rereads.push(day); if (!db.vouchers.some((v) => v.guid === gid(500))) db.vouchers.push(newcomer()); };   // Tally's one-day read puts the row back
+    installTally(tallyOf(all.filter((r) => r.guid !== target).concat([newcomer()])));
+    console.error = (l: any) => { errors.push(String(l)); };
+    const lg = sink();
+    const r = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO, lg.log, rereadDay));
+    tallyMock.uninstallMock();
+    loud();
+    ok("a row written to the day between the read and the delete is deleted with the named one (the weakness) ...", r.state === "pruned" && r.removed.join() === target && r.collateral.length === 1 && r.collateral[0].day === "2026-11-02" && r.collateral[0].extra === 1, JSON.stringify(r.collateral));
+    ok("... and it is caught: a loud error line, and the day is re-read from Tally at once, which puts the row back", errors.some((e) => /COLLATERAL on 2026-11-02/.test(e)) && rereads.join() === "2026-11-02" && r.reread.join() === "2026-11-02" && db.vouchers.some((v) => v.guid === gid(500)));
+    ok("the log line says so too", lg.lines.some((l) => /COLLATERAL: the prune took/.test(l) && /Re-reading that day from Tally now/.test(l)));
+    ok("afterwards the mirror is the original minus the named voucher, plus the writer's row, nothing else changed", db.vouchers.length === 60 && !db.vouchers.some((v) => v.guid === target) && JSON.stringify(db.vouchers.filter((v) => v.guid !== gid(500))) === JSON.stringify(all.filter((v) => v.guid !== target)));
+    ok("the delete signal went out for the named voucher only", db.signals.length === 1 && db.signals[0].pk === target);
+    quiet();
+    // the checker records it in its status
+    const checker2 = new dc.DeletionChecker({ run: async () => r, busy: () => false, now: () => new Date(), setTimer: () => 0, clearTimer: () => {}, log: () => {} }, OPTS);
+    checker2.start(); checker2.request("scan"); await flush();
+    loud();
+    ok("the status (GET /api/realtime/status, `deletion`) records the collateral: a count and what the last one was", checker2.status.collateralRows === 1 && checker2.status.lastCollateral?.[0]?.day === "2026-11-02" && checker2.status.removed === 1);
+    checker2.stop();
+    quiet();
+  }
+  {
+    // another writer DELETES a different row of the day meanwhile: it is named in the report and the day is re-read
+    const all = mkRows(); const target = gid(15), other = gid(14);
+    quiet();
+    const db = new FakeDb(all); const gone: Row[] = [];
+    db.beforeDelete = () => { const i = db.vouchers.findIndex((v) => v.guid === other); gone.push(db.vouchers.splice(i, 1)[0]); };
+    const rereads: string[] = [];
+    installTally(tallyOf(all.filter((r) => r.guid !== target)));
+    const r = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO, () => {}, async (_c, day) => { rereads.push(day); db.vouchers.push(gone[0]); }));
+    tallyMock.uninstallMock();
+    loud();
+    ok("an unnamed row that vanished from the day is named in the report and the day is re-read", r.collateral.length === 1 && r.collateral[0].guids.join() === other && rereads.join() === "2026-11-02" && db.vouchers.some((v) => v.guid === other));
+    quiet();
+  }
+  {
+    // a re-read that fails is logged, never thrown
+    const all = mkRows(); const target = gid(15);
+    const db = new FakeDb(all); db.beforeDelete = () => { db.vouchers.push({ ...all[0], guid: gid(501), date: "2026-11-02" }); };
+    installTally(tallyOf(all.filter((r) => r.guid !== target).concat([{ ...all[0], guid: gid(501), date: "2026-11-02" }])));
+    const lg = sink();
+    const r = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO, lg.log, async () => { throw new Error("tally busy"); }));
+    tallyMock.uninstallMock();
+    loud();
+    ok("a failing re-read is logged, the run still reports (and does not throw)", r.state === "pruned" && r.reread.length === 0 && lg.lines.some((l) => /the re-read of 2026-11-02 failed: tally busy/.test(l)));
+    quiet();
+  }
+  loud();
+
+  // 2. the held flag
+  {
+    const busyFlag = busy;
+    let gate: (() => void) | null = null; let during = false, duringBusy = false; let nowRt = 0;
+    const clock = new Clock();
+    const c = new dc.DeletionChecker({
+      run: async () => { during = true; duringBusy = busyFlag.isTallyBusy(); await new Promise<void>((r) => { gate = r; }); during = false; return { state: "ok", reason: null, listed: 0, mirrored: 0, missing: 0, lines: [], removed: [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0 }; },
+      hold: { begin: busyFlag.beginTallyWork, end: busyFlag.endTallyWork }, busy: () => busyFlag.isTallyBusy(),
+      now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, log: () => {},
+    }, OPTS);
+    c.start();
+    ok("before a run nothing holds the flag", !busyFlag.isTallyBusy());
+    c.request("scan"); await flush();
+    ok("during a run the flag a push or a person's sync respects (isTallyBusy) is held", during && duringBusy && busyFlag.isTallyBusy());
+
+    // the push agent, a person's sync and the old mirror scan all stand down on that same flag
+    quiet();
+    let scans = 0;
+    const orch = { syncChangedVouchers: async () => { scans++; return { tallymessage: [] }; }, syncMastersOnly: async () => ({ success: true }) } as never;
+    const rt: any = new rtMod.RealtimeSync(URL, orch, null, { tickMs: 30_000, safetyMs: 1e12, now: () => nowRt });
+    rt.company = CO; rt.cursor = { masterId: 1, transactionId: 1, fetchedAt: "x" }; rt.timer = {};
+    rt.detector = { mastersChangedSince: async () => false, whatChanged: async () => { scans++; return { vouchers: { count: 0, maxAlterId: 1, voucherNumbers: [] } }; }, updateSnapshot: () => {}, fetchCurrentAlterIds: async () => ({ masterId: 1, transactionId: 1 }) };
+    rt.setWatched(true); rt.nudge("vouchers"); await flush();
+    loud();
+    ok("the old mirror's scan, nudged mid-run, waits (it is skipped as busy, nothing read)", scans === 0 && rt.getStatus().skipped.busy >= 1);
+    quiet();
+
+    // the change watcher: skipped reads while the run holds the flag are not failures and do not push it toward its fall back
+    const wclock = new Clock(); let reads = 0; const health: boolean[] = [];
+    const w = new cw.ChangeWatcher({
+      read: async () => { reads++; return { vouchers: 100, name: CO }; }, expectName: () => CO, nudge: () => {}, busy: () => busyFlag.isTallyBusy(), onHealth: (h) => { health.push(h); },
+      log: () => {}, now: () => wclock.t, setTimer: wclock.setTimer, clearTimer: wclock.clearTimer,
+    }, cw.watcherOptions({}));
+    w.start();
+    (gate as (() => void) | null)?.(); await flush(); c.stop();                                       // let the first run end so the watcher can read once and become healthy
+    await wclock.advance(10_000);
+    const readsBefore = reads;
+    ok("the watcher read normally before the held run: healthy", w.status.healthy && readsBefore >= 1);
+    const c2 = new dc.DeletionChecker({
+      run: async () => { await new Promise<void>((r) => { gate = r; }); return { state: "ok", reason: null, listed: 0, mirrored: 0, missing: 0, lines: [], removed: [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0 }; },
+      hold: { begin: busyFlag.beginTallyWork, end: busyFlag.endTallyWork }, busy: () => busyFlag.isTallyBusy(), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, log: () => {},
+    }, OPTS);
+    c2.start(); c2.request("nightly"); await flush();
+    await wclock.advance(10 * 60_000);                                       // far past the watcher's 5-minute fall-back
+    loud();
+    ok("ten minutes of a held run: the watcher sent no counter read (it stands down, the same as for a push)", reads === readsBefore, `${reads - readsBefore} reads`);
+    ok("and counted no failure: fails 0, still healthy, no fall back, the mirrors keep their watched mode", w.status.fails === 0 && w.status.healthy && w.status.fallbacks === 0 && w.status.fellBackAt === null && health.join() === "true", JSON.stringify({ f: w.status.fails, h: w.status.healthy, fb: w.status.fallbacks, health }));
+    ok("it counted the skips as busy", w.status.skipped.busy > 50);
+    (gate as (() => void) | null)?.(); await flush();
+    ok("the run ends: the flag is released", !busyFlag.isTallyBusy());
+    await wclock.advance(10_000);
+    ok("and the watcher reads again at once", reads > readsBefore && w.status.fails === 0);
+    w.stop(); c2.stop();
+    quiet();
+    // a run that throws still lets go
+    const c3 = new dc.DeletionChecker({ run: async () => { throw new Error("boom"); }, hold: { begin: busyFlag.beginTallyWork, end: busyFlag.endTallyWork }, busy: () => busyFlag.isTallyBusy(), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer, log: () => {} }, OPTS);
+    c3.start(); c3.request("nightly"); await flush();
+    loud();
+    ok("a run that throws releases the flag (never left held)", !busyFlag.isTallyBusy() && c3.status.lastState === "failed");
+    c3.stop();
+    ok("the 60 s minimum gap is the default for scan-triggered runs", OPTS.minGapMs === 60_000);
+    quiet();
+  }
+  loud();
+
+  // 6. the real mark-read shape, entities, order voucher types
+  {
+    const CO2 = "ZZ TEST & SONS (P) LTD. - (from 1-Apr-26)";
+    const types = ["Sales Order Note", "Delivery Note", "Purchase Order", "ZZ TEST Sales & Dispatch", "Sales", "Payment"];
+    const rows: Row[] = mkRows().map((r, i) => ({ ...r, company: CO2, voucher_type: types[i % types.length], voucher_number: i % 6 === 0 ? `${i + 1}/QUOTE-26-27` : r.voucher_number, party_ledger_name: `ZZ TEST A & B (P) LTD. ${i + 1}` }));
+    const gone = [rows[6].guid, rows[28].guid];                               // a "Sales Order Note" (index 6) and a "ZZ TEST Sales & Dispatch" (index 28 is 28 % 6 = 4: Sales; pick by type below)
+    const goneRows = [rows[6], rows.find((r) => r.voucher_type === "ZZ TEST Sales & Dispatch" && r.guid !== rows[6].guid && r.date >= "2026-11-03")!];
+    const goneGuids = goneRows.map((r) => r.guid);
+    void gone;
+    quiet();
+    const db = new FakeDb(rows); const before = JSON.stringify(db.vouchers.filter((v) => !goneGuids.includes(v.guid)));
+    const st = tallyOf(rows.filter((r) => !goneGuids.includes(r.guid)), { name: CO2 });
+    installTally(st);
+    const dry = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO2, () => {}), OPTS, "dryrun");
+    loud();
+    ok("the list in the real mark-read shape (attributes on VOUCHER, TYPE attributes, CRLF, a padded AlterID, an entity in a voucher type and in the company name) reads: 58 vouchers", dry.listed === 58 && dry.mirrored === 60, `${dry.listed}/${dry.mirrored} ${dry.reason ?? ""}`);
+    ok("dry run groups by voucher type, order types and an entity-bearing custom type included", dry.state === "dryrun" && dry.byType["Sales Order Note"] === 1 && dry.byType["ZZ TEST Sales & Dispatch"] === 1, JSON.stringify(dry.byType));
+    quiet();
+    const real = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO2, () => {}));
+    loud();
+    ok("the company name with an & matches the entity-escaped name in Tally's reply, so the run goes ahead and removes exactly the two", real.state === "pruned" && real.removed.join() === goneGuids.join(), `${real.state} ${real.reason ?? ""}`);
+    ok("each is named with its type and number: a Sales Order Note keeps its quote number", real.lines.some((l) => l === `Sales Order Note ${goneRows[0].voucher_number} deleted in Tally` && /QUOTE-26-27/.test(l)) && real.lines.some((l) => l.startsWith("ZZ TEST Sales & Dispatch ")), real.lines.join(" | "));
+    ok("the request to Tally carries the company name entity-escaped, once", st.sent.every((x) => !/<SVCURRENTCOMPANY>[^<]*&(?!amp;|lt;|gt;)/.test(x)) && st.sent.some((x) => x.includes("ZZ TEST &amp; SONS (P) LTD. - (from 1-Apr-26)")));
+    ok("every other row is untouched", JSON.stringify(db.vouchers) === before);
+    ok("the change list carries the type and the party with its &", db.events.length === 2 && db.events.some((e) => e.voucher_type === "ZZ TEST Sales & Dispatch" && /A & B/.test(e.party)), JSON.stringify(db.events.map((e) => [e.voucher_type, e.party])));
+    tallyMock.uninstallMock();
+    quiet();
+  }
+  loud();
+
 
   say(`\n  ${pass} passed, ${fail} failed\n`);
   process.exit(fail === 0 ? 0 : 1);

@@ -12,7 +12,7 @@ import { ChangeDetector } from "./services/changeDetector.js";
 import { SupabaseSync } from "./services/supabaseSync.js";
 import { RealtimeSync } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
-import { DeletionChecker, deletionCheckOn, realDeletionDeps, runDeletionCheck } from "./services/deletionCheck.js";
+import { DeletionChecker, deletionCheckMode, realDeletionDeps, runDeletionCheck } from "./services/deletionCheck.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy, isPushHeld, runAsBackground } from "./services/tallyBusy.js";
@@ -781,11 +781,17 @@ process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is en
 let deletion: DeletionChecker | null = null;
 function startDeletionCheck(): void {
   if (deletion) return;
-  if (!deletionCheckOn()) { console.log("[deletion] DELETION_CHECK is not on: deletions wait for the nightly sync, exactly as before"); return; }
+  const mode = deletionCheckMode();
+  if (mode === "off") { console.log("[deletion] DELETION_CHECK is not on: deletions wait for the nightly sync, exactly as before"); return; }
+  if (mode === "dryrun") console.log("[deletion] DELETION_CHECK=dryrun: it will find and log what it WOULD remove, and remove nothing");
   const company = () => realtime.getStatus().company;
-  const deps = realDeletionDeps(TALLY, supabaseSync, company);
+  /* The one-day read the old mirror already has (syncVouchersOnly, daily): used only when a prune took a row it was not asked to, so that day comes back at once. */
+  const rereadDay = async (co: string, day: string) => { const d = day.replace(/-/g, ""); await orchestrator.syncVouchersOnly(co, d, d, "daily"); };
+  const deps = realDeletionDeps(TALLY, supabaseSync, company, undefined, rereadDay);
   deletion = new DeletionChecker({
-    run: () => runDeletionCheck(deps),
+    run: () => runDeletionCheck(deps, undefined, mode),
+    /* Held for the whole run, the same flag a push and a person's sync respect: the old mirror scans, the watcher's reads and the push agent wait for it. */
+    hold: { begin: beginTallyWork, end: endTallyWork },
     busy: () => isTallyBusy() || realtime.isBusy() || !!primary?.isBusy(),
     active: () => company() !== null && realtime.getStatus().running && supabaseSync.getClient() !== null,
   });

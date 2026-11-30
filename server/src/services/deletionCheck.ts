@@ -42,11 +42,20 @@ import { sameCompany, type TallyCounters } from "./tallyCounters.js";
 import { indiaMinuteOfDay } from "./nightWindow.js";
 import { readCounters } from "./tallyCounters.js";
 import { tallyMirrorReads } from "./erpMirrorSync.js";
-import type { SupabaseSync } from "./supabaseSync.js";
+import { isRealGuidShape, type SupabaseSync } from "./supabaseSync.js";
 
-/** True only when DELETION_CHECK=on. Read when the agent starts, never at import. */
+/**
+ * DELETION_CHECK: `on` runs it and prunes; `dryrun` runs everything except the prune and logs exactly which mirror rows it WOULD remove, by voucher
+ * type (the first run on the real books must be a dry run); anything else, or nothing, is off. Read when the agent starts, never at import.
+ */
+export type DeletionMode = "off" | "on" | "dryrun";
+export function deletionCheckMode(env: Record<string, string | undefined> = process.env): DeletionMode {
+  const v = (env.DELETION_CHECK ?? "").trim().toLowerCase();
+  return v === "on" ? "on" : v === "dryrun" ? "dryrun" : "off";
+}
+/** True only when DELETION_CHECK=on (a real prune). `dryrun` is not "on": it never prunes. */
 export function deletionCheckOn(env: Record<string, string | undefined> = process.env): boolean {
-  return (env.DELETION_CHECK ?? "").trim().toLowerCase() === "on";
+  return deletionCheckMode(env) === "on";
 }
 
 /** Office hours, India time: 09:00 up to (not including) 21:00. Read from the UTC clock (+5:30, no daylight saving), never the machine's zone. */
@@ -66,7 +75,7 @@ export interface DeletionOptions {
   intervalMs: number;
   /** How soon a wanted run that found Tally busy is tried again. */
   busyRetryMs: number;
-  /** The least gap between two runs (except the nightly one): back-to-back scans do not mean back-to-back list reads. */
+  /** The least gap between two runs (except the nightly one): back-to-back scans do not mean back-to-back list reads (60 s; the quiet-hours timer is 5 minutes). */
   minGapMs: number;
   /** After a refusal or failure, how long an automatic run waits (the nightly one does not). */
   refusalCooldownMs: number;
@@ -82,7 +91,7 @@ export function deletionOptions(env: Record<string, string | undefined> = proces
     floor: 0.8,
     intervalMs: n(env.DELETION_CHECK_INTERVAL_MS, 5 * 60_000, 1_000),
     busyRetryMs: 5_000,
-    minGapMs: n(env.DELETION_CHECK_MIN_GAP_MS, 20_000, 0),
+    minGapMs: n(env.DELETION_CHECK_MIN_GAP_MS, 60_000, 0),
     refusalCooldownMs: 10 * 60_000,
     deferRetryMs: 10_000,
     deferMax: 6,
@@ -108,11 +117,13 @@ export interface DeletionDeps {
   /** The mirror's own rows for these GUIDs. Null when it cannot answer. */
   mirrorDetails: (company: string, guids: string[]) => Promise<Array<Record<string, any>> | null>;
   /** Carry out the prune for exactly these rows. */
-  prune: (company: string, rows: MirrorRow[]) => Promise<{ removed: string[]; held: Array<{ day: string; guids: string[]; why: string }>; note: string }>;
+  prune: (company: string, rows: MirrorRow[]) => Promise<{ removed: string[]; held: Array<{ day: string; guids: string[]; why: string }>; collateral?: Array<{ day: string; guids: string[]; extra: number }>; note: string }>;
+  /** Read one day (YYYY-MM-DD) from Tally again and put it into the mirror (the existing one-day read). Used only when a prune took rows it was not asked to. */
+  rereadDay?: (company: string, day: string) => Promise<void>;
   log?: (line: string) => void;
 }
 
-export type DeletionState = "skipped" | "ok" | "pruned" | "refused" | "failed" | "deferred";
+export type DeletionState = "skipped" | "ok" | "pruned" | "refused" | "failed" | "deferred" | "dryrun";
 export interface DeletionReport {
   state: DeletionState;
   /** Plain English: why a run refused, failed, was deferred or skipped. Null otherwise. */
@@ -126,6 +137,14 @@ export interface DeletionReport {
   lines: string[];
   removed: string[];
   held: Array<{ day: string; guids: string[]; why: string }>;
+  /** Dry run only: the Activity lines of what WOULD be removed, and how many of each voucher type. Nothing was removed. */
+  wouldRemove: string[];
+  byType: Record<string, number>;
+  /** Rows a prune took that it was not asked to (a writer got in between), by day, and the days re-read from Tally to put them back. */
+  collateral: Array<{ day: string; guids: string[]; extra: number }>;
+  reread: string[];
+  /** Mirror rows whose key is not a real Tally GUID (never compared, never removed). */
+  skippedNonGuid: number;
 }
 
 const clean = (s: unknown): string => String(s ?? "").trim();
@@ -141,13 +160,13 @@ export function detailLine(r: MirrorRow): string {
 }
 
 function report(state: DeletionState, reason: string | null, extra: Partial<DeletionReport> = {}): DeletionReport {
-  return { state, reason, listed: 0, mirrored: 0, missing: 0, lines: [], removed: [], held: [], ...extra };
+  return { state, reason, listed: 0, mirrored: 0, missing: 0, lines: [], removed: [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0, ...extra };
 }
 
 const isoDay = (d: unknown): string | null => { const m = /^(\d{4}-\d{2}-\d{2})/.exec(clean(d)); return m ? m[1] : null; };
 
 /** One check. Never throws; every way it can go wrong is a report, and none of them prunes. */
-export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = deletionOptions()): Promise<DeletionReport> {
+export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = deletionOptions(), mode: "on" | "dryrun" = "on"): Promise<DeletionReport> {
   const log = deps.log ?? ((l: string) => console.log(`[deletion] ${l}`));
   const refuse = (reason: string, extra: Partial<DeletionReport> = {}) => { log(`REFUSED, nothing pruned: ${reason}`); return report("refused", reason, extra); };
   const fail = (reason: string, extra: Partial<DeletionReport> = {}) => { log(`failed, nothing pruned: ${reason}`); return report("failed", reason, extra); };
@@ -176,9 +195,14 @@ export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = 
 
     const mirror = await deps.mirrorRows(company, from, to);
     if (!mirror) return fail("the mirror's rows could not be read", { listed: list.length });
-    const mirrorGuids = mirror.map((m) => clean(m.guid)).filter(Boolean);
+    /* A row keyed any other way than a real Tally GUID (the "Company|type|date|number|party" fallback, a Day Book row) can never be in Tally's list, so it
+       is never evidence of a deletion: it is left out of the comparison and of every count. */
+    const allKeys = mirror.map((m) => clean(m.guid)).filter(Boolean);
+    const mirrorGuids = allKeys.filter((g) => isRealGuidShape(g));
+    const skippedNonGuid = allKeys.length - mirrorGuids.length;
+    if (skippedNonGuid > 0) log(`${skippedNonGuid} mirror row(s) have a key that is not a real Tally GUID; they are never compared or removed`);
     const mirrored = mirrorGuids.length;
-    if (mirrored === 0) return report("ok", null, { listed: list.length });
+    if (mirrored === 0) return report("ok", null, { listed: list.length, skippedNonGuid });
 
     // 4. The 80 % floor, both ways.
     if (list.length < o.floor * mirrored) {
@@ -214,13 +238,26 @@ export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = 
     const rows = missingGuids.map((g) => byGuid.get(g)!);
 
     log(`${rows.length} voucher(s) in the mirror are not in Tally: ${rows.map(detailLine).join("; ")}`);
+    if (mode === "dryrun") {
+      const byType: Record<string, number> = {};
+      for (const r of rows) { const t = clean(r.voucher_type) || "Voucher"; byType[t] = (byType[t] ?? 0) + 1; }
+      log(`DRY RUN, nothing removed. It WOULD remove ${rows.length} mirror row(s): ${Object.entries(byType).map(([t, n]) => `${t} x${n}`).join(", ")}`);
+      for (const r of rows) log(`DRY RUN would remove: ${detailLine(r)} [${r.guid}]`);
+      return report("dryrun", null, { listed: list.length, mirrored, missing: missingGuids.length, wouldRemove: rows.map(activityLine), byType, skippedNonGuid });
+    }
     const res = await deps.prune(company, rows);
+    const collateral = res.collateral ?? [];
+    const reread: string[] = [];
+    for (const c of collateral) {
+      log(`COLLATERAL: the prune took ${c.guids.length} unnamed row(s) off ${c.day}${c.extra ? ` (and ${c.extra} more it did not name)` : ""}: ${c.guids.join(", ") || "(none identified)"}. Re-reading that day from Tally now to put them back`);
+      try { if (deps.rereadDay) { await deps.rereadDay(company, c.day); reread.push(c.day); } else log(`no re-read is wired; day ${c.day} must be re-read by hand`); } catch (e) { log(`the re-read of ${c.day} failed: ${(e as Error).message}; the next sync of that day will bring the rows back`); }
+    }
     const removedRows = rows.filter((r) => res.removed.includes(r.guid));
     const lines = removedRows.map(activityLine);
     for (const r of removedRows) log(detailLine(r));
     for (const h of res.held) log(`HELD, not removed (${h.guids.length} voucher(s) on ${h.day}): ${h.why}`);
     return report(removedRows.length > 0 ? "pruned" : (res.held.length > 0 ? "refused" : "ok"), res.held.length ? res.held.map((h) => h.why).join("; ") : null, {
-      listed: list.length, mirrored, missing: missingGuids.length, lines, removed: removedRows.map((r) => r.guid), held: res.held,
+      listed: list.length, mirrored, missing: missingGuids.length, lines, removed: removedRows.map((r) => r.guid), held: res.held, collateral, reread, skippedNonGuid,
     });
   } catch (e) {
     return fail(`unexpected: ${(e as Error).message}`);
@@ -233,6 +270,8 @@ export type DeletionReason = "scan" | "timer" | "nightly";
 
 export interface CheckerDeps {
   run: () => Promise<DeletionReport>;
+  /** Held for the whole of a run (index.ts: beginTallyWork / endTallyWork), so a push, a person's sync and the mirror scans wait for it, the same way they wait for each other. */
+  hold?: { begin: () => void; end: () => void };
   /** True while anything else holds Tally: a push, a person's sync, a mirror run, a scan. No run starts then. */
   busy: () => boolean;
   /** False while nothing is listening (no mirror running, no database): nothing runs. Default true. */
@@ -250,6 +289,11 @@ export interface CheckerStatus {
   lastState: DeletionState | null;
   lastReason: string | null;
   removed: number;
+  /** Rows a prune took without being asked, over all runs (each day was re-read from Tally at once); and what the last such run found. */
+  collateralRows: number;
+  lastCollateral: Array<{ day: string; guids: string[]; extra: number }> | null;
+  /** Dry run: what the last run would have removed. */
+  lastWouldRemove: string[] | null;
   refusals: number;
   skippedBusy: number;
   /** What is waiting to run, or null. */
@@ -258,7 +302,7 @@ export interface CheckerStatus {
 
 /** Runs the check one at a time, when Tally is free, on the schedule above. */
 export class DeletionChecker {
-  readonly status: CheckerStatus = { running: false, runs: 0, lastRunAt: null, lastState: null, lastReason: null, removed: 0, refusals: 0, skippedBusy: 0, wanted: null };
+  readonly status: CheckerStatus = { running: false, runs: 0, lastRunAt: null, lastState: null, lastReason: null, removed: 0, collateralRows: 0, lastCollateral: null, lastWouldRemove: null, refusals: 0, skippedBusy: 0, wanted: null };
   private on = false;
   private inFlight = false;
   private wantedReason: DeletionReason | null = null;
@@ -267,6 +311,8 @@ export class DeletionChecker {
   private lastRunMs = 0;
   private lastRefusedMs = 0;
   private deferred = 0;
+  /** True while the wanted run is a retry of one deferred because the counter moved: it is not held back by the minimum gap (it is a few seconds on purpose). */
+  private deferRetry = false;
 
   constructor(private d: CheckerDeps, private o: DeletionOptions = deletionOptions()) {}
 
@@ -316,6 +362,7 @@ export class DeletionChecker {
   request(reason: DeletionReason): void {
     if (!this.on) return;
     this.deferred = 0;
+    this.deferRetry = false;
     // The nightly run outranks the others and is never held back by a cooldown.
     if (this.wantedReason !== "nightly") this.wantedReason = reason === "nightly" ? "nightly" : (this.wantedReason ?? reason);
     this.status.wanted = this.wantedReason;
@@ -335,21 +382,32 @@ export class DeletionChecker {
     const nowMs = this.now().getTime();
     if (reason !== "nightly") {
       const sinceRun = nowMs - this.lastRunMs;
-      if (this.lastRunMs && sinceRun < this.o.minGapMs) { this.later(this.o.minGapMs - sinceRun); return; }
+      if (!this.deferRetry && this.lastRunMs && sinceRun < this.o.minGapMs) { this.later(this.o.minGapMs - sinceRun); return; }
       if (this.lastRefusedMs && nowMs - this.lastRefusedMs < this.o.refusalCooldownMs) { this.wantedReason = null; this.status.wanted = null; return; }
     }
     this.wantedReason = null; this.status.wanted = null;
+    this.deferRetry = false;
     this.inFlight = true;
     let rep: DeletionReport;
-    try { rep = await this.d.run(); } catch (e) { rep = report("failed", (e as Error).message); this.log(`run threw: ${rep.reason}`); } finally { this.inFlight = false; }
+    let held = false;
+    try { this.d.hold?.begin(); held = !!this.d.hold; } catch (e) { this.log(`could not hold the Tally flag: ${(e as Error).message}`); }
+    try { rep = await this.d.run(); } catch (e) { rep = report("failed", (e as Error).message); this.log(`run threw: ${rep.reason}`); } finally {
+      this.inFlight = false;
+      if (held) { try { this.d.hold?.end(); } catch (e) { this.log(`could not release the Tally flag: ${(e as Error).message}`); } }
+    }
     this.lastRunMs = this.now().getTime();
     this.status.runs++;
     this.status.lastRunAt = new Date(this.lastRunMs).toISOString();
     this.status.lastState = rep.state;
     this.status.lastReason = rep.reason;
     this.status.removed += rep.removed.length;
+    if (rep.collateral.length > 0) {
+      this.status.collateralRows += rep.collateral.reduce((n, c) => n + c.guids.length + c.extra, 0);
+      this.status.lastCollateral = rep.collateral;
+    }
+    if (rep.state === "dryrun") this.status.lastWouldRemove = rep.wouldRemove;
     if (rep.state === "refused" || rep.state === "failed") { this.status.refusals++; this.lastRefusedMs = this.lastRunMs; } else this.lastRefusedMs = 0;
-    if (rep.state === "deferred" && this.deferred < this.o.deferMax) { this.deferred++; this.wantedReason = reason; this.status.wanted = reason; this.later(this.o.deferRetryMs); }
+    if (rep.state === "deferred" && this.deferred < this.o.deferMax) { this.deferred++; this.wantedReason = reason; this.status.wanted = reason; this.deferRetry = true; this.later(this.o.deferRetryMs); }
     else if (rep.state !== "deferred") this.deferred = 0;
     // A request that arrived while the run was in flight is served now (through the gap rule).
     if (this.wantedReason !== null && !this.retryTimer) void this.drain();
@@ -360,7 +418,7 @@ export class DeletionChecker {
  * The real seams. The Tally half is the ERP mirror's own trimmed list read and the proven counter read; the database half is SupabaseSync.
  * `company` is the name the old mirror is keyed on (what RealtimeSync reads from Tally), the same name the counter reply is checked against.
  */
-export function realDeletionDeps(tallyUrl: string, sync: SupabaseSync, company: () => string | null, log?: (l: string) => void): DeletionDeps {
+export function realDeletionDeps(tallyUrl: string, sync: SupabaseSync, company: () => string | null, log?: (l: string) => void, rereadDay?: DeletionDeps["rereadDay"]): DeletionDeps {
   return {
     company,
     counters: (co) => readCounters(tallyUrl, co),
@@ -368,6 +426,7 @@ export function realDeletionDeps(tallyUrl: string, sync: SupabaseSync, company: 
     mirrorRows: (co, from, to) => sync.mirrorDayRows(co, from, to),
     mirrorDetails: (co, guids) => sync.mirrorVoucherDetails(co, guids),
     prune: (co, rows) => sync.pruneDeletedVouchers(co, rows),
+    rereadDay,
     log,
   };
 }
