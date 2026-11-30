@@ -120,6 +120,11 @@ export interface BankAllocation {
   instrumentNumber: string;    // UTR / cheque number
   favouring: string;           // party the instrument is drawn in favour of
   instrumentDate?: string;     // YYYY-MM-DD; defaults to the voucher date
+  /**
+   * The day the bank paid it (Tally's Bankers Date), YYYY-MM-DD. Left out: a cheque is not yet cleared and an electronic transfer is
+   * cleared on its own date. Null: not cleared, whatever the mode (F5, 30-Nov-2026).
+   */
+  bankersDate?: string | null;
 }
 
 export interface LedgerEntry {

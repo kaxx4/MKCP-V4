@@ -24,6 +24,7 @@
  * Tally is, and a bar that moves on a timer is a lie about work that has not
  * happened.
  */
+import { readAlterId } from "./statusRoutine.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabaseClient, offlineReason } from "./supabaseClient.js";
 import { withTally } from "./tallyGate.js";
@@ -336,7 +337,10 @@ export class ReportRunner {
     try {
       const result = await withTally(this.tallyUrl, `report ${def.key}`, async () => {
         if (!(await this.claim(job.id))) return null;
-        return fetchReport(this.tallyUrl, job.company, def, period);
+        /* F1 (30-Nov-2026): Tally's change counter just before the report, so a reader can tell which vouchers were entered or
+           changed after it (a voucher's alter id above the mark). One small read; null if Tally does not answer it. */
+        const alterIdAtCapture = await readAlterId(this.tallyUrl, job.company);
+        return { ...(await fetchReport(this.tallyUrl, job.company, def, period)), alterIdAtCapture };
       });
       if (!result) { console.log(`[reports] job ${job.id} was taken by another machine; left to it`); return; }
 
@@ -356,6 +360,7 @@ export class ReportRunner {
         row_count: result.rows.length,
         elapsed_ms: result.elapsedMs,
         captured_at: new Date().toISOString(),
+        alter_id_at_capture: result.alterIdAtCapture,
       }, { onConflict: "company,report" });
       if (snapErr) throw new Error(`stored nothing: ${snapErr.message}`);
 

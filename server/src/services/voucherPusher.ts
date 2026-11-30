@@ -76,11 +76,18 @@ export function isInvoiceShaped(p: VoucherPayload): boolean {
  */
 function buildBankAllocation(b: NonNullable<LedgerEntry["bankAllocation"]>, amount: number, isDeemedPositive: boolean, voucherDate: string): string {
   const d = toVoucherDate(b.instrumentDate ?? voucherDate);
+  /* F5 (30-Nov-2026): Tally's Bankers Date is the day the bank paid the instrument, which its bank reconciliation reads. A cheque is
+     written days before the bank pays it, so a cheque paid out goes without one until the bank's mail says it was paid; an electronic transfer is
+     paid on its own date. Stamping every cheque with its writing day showed it cleared at once and hid the cheques in flight. */
+  /* Only a cheque PAID OUT waits: a cheque received is deposited and cleared the same day (owner, 30-Nov-2026). The bank line of a
+     payment is a credit (isDeemedPositive false). */
+  const chequeOut = /^che?que$/i.test((b.transferMode ?? "").trim()) && !isDeemedPositive;
+  const bankers = b.bankersDate === null ? null : b.bankersDate ? toVoucherDate(b.bankersDate) : chequeOut ? null : d;
   return `
     <BANKALLOCATIONS.LIST>
       <DATE>${d}</DATE>
-      <INSTRUMENTDATE>${d}</INSTRUMENTDATE>
-      <BANKERSDATE>${d}</BANKERSDATE>
+      <INSTRUMENTDATE>${d}</INSTRUMENTDATE>${bankers ? `
+      <BANKERSDATE>${bankers}</BANKERSDATE>` : ""}
       <TRANSACTIONTYPE>${esc(b.transactionType)}</TRANSACTIONTYPE>
       <TRANSFERMODE>${esc(b.transferMode)}</TRANSFERMODE>
       <INSTRUMENTNUMBER>${esc(b.instrumentNumber)}</INSTRUMENTNUMBER>

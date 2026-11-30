@@ -13,7 +13,7 @@
 import "dotenv/config";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { tallyPost, HEALTH_XML } from "../tally.js";
-import { escapeXml as escXml } from "./xml.js";
+import { escapeXml as escXml, decodeXmlEntities } from "./xml.js";
 import { convertCompanies } from "../converters/convert.js";
 import { reconcile, type ReconcileReport } from "./reconcile.js";
 import { supabaseClient } from "./supabaseClient.js";
@@ -56,8 +56,8 @@ function supa(): SupabaseClient | null {
   return supabaseClient();
 }
 
-/** Tally's monotonic alteration id — any edit anywhere bumps it. */
-async function readAlterId(tallyUrl: string, company: string): Promise<number | null> {
+/** Tally's monotonic alteration id — any edit anywhere bumps it. Read from the named company's block when Tally lists several. */
+export async function readAlterId(tallyUrl: string, company: string): Promise<number | null> {
   const xml = `<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>MkAlterId</ID></HEADER>
 <BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
 <SVCURRENTCOMPANY>${escXml(company)}</SVCURRENTCOMPANY></STATICVARIABLES>
@@ -66,8 +66,28 @@ async function readAlterId(tallyUrl: string, company: string): Promise<number | 
 </COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>`;
   try {
     const resp: string = await tallyPost(tallyUrl, xml, 30_000, true);
-    return num(/<ALTVCHID[^>]*>([^<]*)<\/ALTVCHID>/.exec(resp)?.[1]);
+    return alterIdFromXml(resp, company);
   } catch { return null; }
+}
+
+/**
+ * The change counter in a reply, from the named company's block. A name comes back entity-encoded ("A &amp; B"), so it is decoded, then
+ * compared trimmed and without regard to case. One block, or none, is read as it always was (the whole reply). Several blocks and none
+ * the named one is "unknown" (null): another company's counter would make the status check say the wrong thing with confidence.
+ */
+export function alterIdFromXml(resp: string, company: string): number | null {
+  const blocks = [...resp.matchAll(/<COMPANY\b([^>]*)>[\s\S]*?<\/COMPANY>/g)].map((m) => ({
+    name: decodeXmlEntities(/\bNAME="([^"]*)"/.exec(m[1])?.[1] ?? "").trim().toLowerCase(),
+    xml: m[0],
+  }));
+  let scope = resp;
+  if (blocks.length > 1) {
+    const want = company.trim().toLowerCase();
+    const named = blocks.find((b) => b.name === want);
+    if (!named) return null;
+    scope = named.xml;
+  }
+  return num(/<ALTVCHID[^>]*>([^<]*)<\/ALTVCHID>/.exec(scope)?.[1]);
 }
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
