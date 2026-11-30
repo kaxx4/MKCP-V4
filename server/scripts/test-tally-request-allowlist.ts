@@ -153,7 +153,7 @@ async function main(): Promise<void> {
   const [
     tallyRequest, tallyReports, tallyMock, tallyLog, tallyMod, xmlBuilder, collections, erpMirror, changeDet, safePush,
     erpJobAgent, localSession, billSettlement, tallyMasters, priceList, gstRates, numbering, masterJobs, masterPusher,
-    cashBuyer, reconcileMod,
+    cashBuyer, reconcileMod, countersMod,
   ] = await Promise.all([
     import("../src/services/tallyRequest.js"), import("../src/services/tallyReports.js"), import("../src/services/tallyMock.js"),
     import("../src/services/tallyLog.js"), import("../src/tally.js"), import("../src/services/xmlBuilder.js"),
@@ -162,6 +162,7 @@ async function main(): Promise<void> {
     import("../src/services/billSettlement.js"), import("../src/services/tallyMasters.js"), import("../src/services/tallyPriceList.js"),
     import("../src/services/tallyGstRates.js"), import("../src/services/voucherNumbering.js"), import("../src/services/masterJobs.js"),
     import("../src/services/masterPusher.js"), import("../src/services/cashBuyerBackfill.js"), import("../src/services/reconcile.js"),
+    import("../src/services/tallyCounters.js"),
   ]);
   tallyLog.configureTallyLog(join(tmpdir(), "mkcp-test-tally-request-allowlist-log.jsonl"));
 
@@ -249,6 +250,8 @@ async function main(): Promise<void> {
     { name: "ChangeDetector.whatChanged", file: "services/changeDetector.ts", minRequests: 3,
       run: () => new changeDet.ChangeDetector().whatChanged(FAKE_URL, CO, { masterId: 5, transactionId: 7, fetchedAt: "2026-09-05T00:00:00Z" } as any) },
     { name: "reconcile (the Tally half)", file: "services/reconcile.ts", run: () => reconcileMod.reconcile(FAKE_URL, CO, "2026-09-01", "2026-09-05") },
+    // P2.1: the change watcher's counter read (every 3 s), through the real function; also the status check's readAlterId
+    { name: "tallyCounters.readCounters (the change watcher's read, every 3 s)", file: "services/tallyCounters.ts", run: () => countersMod.readCounters(FAKE_URL, CO) },
     { name: "HEALTH_XML (company listing)", file: "tally.ts", run: (c) => { c.xmls.push(tallyMod.HEALTH_XML); } },
   ];
 
@@ -296,7 +299,8 @@ async function main(): Promise<void> {
     "services/changeDetector.ts": "Part A (ChangeDetector)",
     "services/reconcile.ts": "Part A (reconcile, Tally half)",
     "tally.ts": "Part A (HEALTH_XML)",
-    "services/statusRoutine.ts": "Part B only: its one request is checked below (imports dotenv/config, so it is not run here)",
+    "services/tallyCounters.ts": "Part A (readCounters, the change watcher's counter read); also checked below for its exact field list",
+    "services/statusRoutine.ts": "builds no request of its own since P2.1: readAlterId calls tallyCounters.readCounters (imports dotenv/config, so it is not run here)",
     "services/erpMirrorSync.ts": "Part A (its CollectionDefs through xmlBuilder)",
     "services/erpMasters.ts": "Part A (its defs through xmlBuilder)",
     "services/syncOrchestrator.ts": "Part A (its defs through xmlBuilder)",
@@ -336,9 +340,15 @@ async function main(): Promise<void> {
   ok(`every file that builds a Tally request is listed (${scanned} files scanned)`, unlisted.length === 0,
     `not in SITES_BY_FILE: ${unlisted.join(", ")}. Add its requests to Part A first, then list the file`);
   ok("no wildcard written into any request template in server/src", wildcardHits.length === 0, `at ${wildcardHits.join(", ")}`);
+  const counters = readFileSync(join(SRC, "services", "tallyCounters.ts"), "utf8");
+  const counterXml = /`(<ENVELOPE>[^`]*MkAlterId[^`]*)`/.exec(counters)?.[1]?.replace(/\$\{[^}]*}/g, "ZZ TEST COMPANY");
+  ok("the counter request (MkAlterId) is found in tallyCounters.ts and passes", !!counterXml && check(counterXml).length === 0, counterXml ? check(counterXml).join(" | ") : "could not find it");
+  const counterFields = counterXml ? [...counterXml.matchAll(/<NATIVEMETHOD>([^<]*)<\/NATIVEMETHOD>/g)].map((m) => m[1]).join() : "";
+  ok("the counter request asks for exactly Name, AltVchId, AltMstId on a Company (the shape statusRoutine proved), no filter and no dates", counterFields === "Name,AltVchId,AltMstId" && /<TYPE>Company<\/TYPE>/.test(counterXml ?? "") && !/<FILTER>|SVFROMDATE|SVTODATE/.test(counterXml ?? ""));
   const status = readFileSync(join(SRC, "services", "statusRoutine.ts"), "utf8");
-  const statusXml = /`(<ENVELOPE>[^`]*MkAlterId[^`]*)`/.exec(status)?.[1]?.replace(/\$\{[^}]*\}/g, "ZZ TEST COMPANY");
-  ok("statusRoutine's one request (MkAlterId) is found and passes", !!statusXml && check(statusXml).length === 0, statusXml ? check(statusXml).join(" | ") : "could not find it");
+  ok("statusRoutine.ts no longer carries a request template of its own", !/<ENVELOPE>/.test(status));
+  const watcherSrc = readFileSync(join(SRC, "services", "changeWatcher.ts"), "utf8");
+  ok("changeWatcher.ts builds no Tally request (it only calls readCounters, through its caller)", !/<ENVELOPE>|<NATIVEMETHOD>|tallyPost\(/.test(watcherSrc.replace(/\/\*[\s\S]*?\*\//g, "")));
   ok("no listed file is stale (each exists)", Object.keys(SITES_BY_FILE).every((k) => { try { statSync(join(SRC, k)); return true; } catch { return false; } }));
 
   console.log("\n  " + "-".repeat(62));

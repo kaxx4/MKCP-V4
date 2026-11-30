@@ -13,7 +13,6 @@
 import "dotenv/config";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { tallyPost, HEALTH_XML } from "../tally.js";
-import { escapeXml as escXml, decodeXmlEntities } from "./xml.js";
 import { convertCompanies } from "../converters/convert.js";
 import { reconcile, type ReconcileReport } from "./reconcile.js";
 import { supabaseClient } from "./supabaseClient.js";
@@ -48,46 +47,31 @@ export interface StatusReport {
 }
 
 
-const num = (s: string | undefined) => { const n = parseInt(String(s ?? "").replace(/[^\d-]/g, ""), 10); return Number.isFinite(n) ? n : null; };
-
 /* Null is fine here: the status check still reports everything it can read
    from Tally, and says the Supabase half is unavailable. */
 function supa(): SupabaseClient | null {
   return supabaseClient();
 }
 
+/* The counter read lives in tallyCounters.ts (no database import, so the change watcher and the request allowlist test can use it);
+   re-exported here because this file is where it started. */
+export { readCounters, countersRequest, countersFromXml, COUNTER_READ_TIMEOUT_MS, type TallyCounters } from "./tallyCounters.js";
+import { readCounters, countersFromXml } from "./tallyCounters.js";
+
 /** Tally's monotonic alteration id — any edit anywhere bumps it. Read from the named company's block when Tally lists several. */
 export async function readAlterId(tallyUrl: string, company: string): Promise<number | null> {
-  const xml = `<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>MkAlterId</ID></HEADER>
-<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-<SVCURRENTCOMPANY>${escXml(company)}</SVCURRENTCOMPANY></STATICVARIABLES>
-<TDL><TDLMESSAGE><COLLECTION NAME="MkAlterId" ISMODIFY="No"><TYPE>Company</TYPE>
-<NATIVEMETHOD>Name</NATIVEMETHOD><NATIVEMETHOD>AltVchId</NATIVEMETHOD>
-</COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>`;
   try {
-    const resp: string = await tallyPost(tallyUrl, xml, 30_000, true);
-    return alterIdFromXml(resp, company);
+    return (await readCounters(tallyUrl, company, 30_000)).vouchers;
   } catch { return null; }
 }
 
 /**
- * The change counter in a reply, from the named company's block. A name comes back entity-encoded ("A &amp; B"), so it is decoded, then
- * compared trimmed and without regard to case. One block, or none, is read as it always was (the whole reply). Several blocks and none
- * the named one is "unknown" (null): another company's counter would make the status check say the wrong thing with confidence.
+ * The voucher change counter in a reply, from the named company's block (see `countersFromXml`). One block, or none, is read as it always was
+ * (the whole reply). Several blocks and none the named one is "unknown" (null): another company's counter would make the status check say the
+ * wrong thing with confidence.
  */
 export function alterIdFromXml(resp: string, company: string): number | null {
-  const blocks = [...resp.matchAll(/<COMPANY\b([^>]*)>[\s\S]*?<\/COMPANY>/g)].map((m) => ({
-    name: decodeXmlEntities(/\bNAME="([^"]*)"/.exec(m[1])?.[1] ?? "").trim().toLowerCase(),
-    xml: m[0],
-  }));
-  let scope = resp;
-  if (blocks.length > 1) {
-    const want = company.trim().toLowerCase();
-    const named = blocks.find((b) => b.name === want);
-    if (!named) return null;
-    scope = named.xml;
-  }
-  return num(/<ALTVCHID[^>]*>([^<]*)<\/ALTVCHID>/.exec(scope)?.[1]);
+  return countersFromXml(resp, company).vouchers;
 }
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);

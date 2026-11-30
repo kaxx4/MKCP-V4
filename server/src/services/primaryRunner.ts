@@ -20,6 +20,7 @@ import { pendingVanishAcks, normType, type MirrorAlarm } from "./mirrorGuards.js
 import { firePreflightNudge } from "./preflightNudge.js";
 import { runMasters, supabaseMastersStore, fetchGstWithinLimit, type MastersStore } from "./erpMasters.js";
 import { loadCompanyYears, type CompanyYear } from "./companyYears.js";
+import { changeWatcherOn } from "./changeWatcher.js";
 import { primaryModeOn, primaryModeRefusal, primaryGuid, primaryCompanyName, primaryCompanyKey } from "./primaryMode.js";
 import { agentMachineId, supabaseClient } from "./supabaseClient.js";
 import { tallyCompany } from "../config/company.js";
@@ -342,6 +343,14 @@ export interface MirrorLoopStatus extends LoopStatus { alarms: MirrorAlarmNote[]
 export const MIRROR_HOLD_HEALTH_AFTER = 2;
 /** While a hold lasts, the sync-health row is written again at most this often. */
 export const MIRROR_HOLD_HEALTH_EVERY_MS = 60 * 60_000;
+/** P2.1: how soon a pass the queue loop made wait (or that a nudge arrived during) is tried again. */
+export const NUDGE_RETRY_MS = 2_000;
+/** P2.1: with the change watcher on, the mirror loop's own timer is no shorter than this (30 minutes, the safety interval); the watcher's nudges do the real work. */
+export const MIRROR_SAFETY_MS = 30 * 60_000;
+/** The mirror loop's own timer: the configured tick, stretched to the safety interval while the change watcher is on (CHANGE_WATCHER not off). Pure. */
+export function mirrorTimerMs(tickMs: number, watcherOn: boolean, safetyMs: number = MIRROR_SAFETY_MS): number {
+  return watcherOn ? Math.max(tickMs, safetyMs) : tickMs;
+}
 
 /** What the sync-health signal is told: one row for the web's sync log (tally_sync_history). */
 export interface MirrorHealthNote { syncType: string; startedAt: string; errors: string[]; counts: Record<string, unknown> }
@@ -495,18 +504,43 @@ export class PrimaryMirrorLoop {
     return rep;
   }
 
+  /** A pass was asked for (nudge) and has not started yet, or a nudge arrived during a pass. */
+  private wanted = false;
+  private runLoop: (() => Promise<void>) | null = null;
+
+  /**
+   * P2.1: the change watcher saw Tally's counters move. Run one pass now (the planner picks the work, normally an incremental) instead of waiting
+   * for the timer, which the watcher's presence stretches to the safety interval. A nudge during a pass, or while the queue loop is mid-round,
+   * is not lost: the pass runs again as soon as the flag clears (NUDGE_RETRY_MS). Coalesces; never throws; ignored when the loop is not running.
+   */
+  nudge(): void {
+    if (!this.status.running || !this.runLoop) return;
+    this.wanted = true;
+    if (this.status.busy) return;                  // the running pass ends by looking at `wanted`
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.runLoop?.(), 0);
+    this.timer.unref?.();
+  }
+
   start(): void {
     if (this.status.running) return;
     this.status.running = true;
     const loop = async () => {
       if (!this.status.running) return;
-      await this.tick();
-      if (this.status.running) { this.timer = setTimeout(loop, this.o.tickMs); this.timer.unref?.(); }
+      this.wanted = false;
+      const rep = await this.tick();
+      if (!this.status.running) return;
+      /* A nudge that arrived during the pass, or a pass the queue loop made wait, comes back soon; otherwise the normal timer. */
+      const queueWaited = !!rep.skipped && /^the queue/.test(rep.skipped);
+      const soon = this.wanted || queueWaited;
+      this.timer = setTimeout(loop, soon ? NUDGE_RETRY_MS : this.o.tickMs);
+      this.timer.unref?.();
     };
+    this.runLoop = loop;
     this.timer = setTimeout(loop, 30_000);        // the first pass waits half a minute, so the queue loop's first lease comes first
     this.timer.unref?.();
   }
-  stop(): void { this.status.running = false; if (this.timer) clearTimeout(this.timer); this.timer = null; }
+  stop(): void { this.status.running = false; if (this.timer) clearTimeout(this.timer); this.timer = null; this.runLoop = null; }
 }
 
 // ── Housekeeping (D-M.262) ────────────────────────────────────────────────────
@@ -594,6 +628,10 @@ export class PrimaryHousekeeping {
 // ── Start it ──────────────────────────────────────────────────────────────────
 export interface PrimaryHandle {
   stop(): void;
+  /** P2.1: ask the mirror loop for one pass now (the change watcher saw a counter move). */
+  nudgeMirror(): void;
+  /** P2.1: true while the queue loop or the mirror loop is mid-round (the change watcher stands down then). */
+  isBusy(): boolean;
   status(): { mode: "primary"; company: string; machine: string; queue: LoopStatus; mirror: MirrorLoopStatus; housekeeping: HousekeepingStatus; agent: unknown };
 }
 
@@ -644,7 +682,7 @@ function startPrimaryModeInner(tallyUrl: string, env: Env, deps: PrimaryDeps): P
   const pinNow = async () => (await seams.pin(k.company))?.reason ?? null;
   const mastersStore = guardedMastersStore(supabaseMastersStore(c as any, k.machine, k.key, k.companyKey, false), pinNow);
   const mirror = new PrimaryMirrorLoop({
-    store, tally: tallyMirrorReads(k.tallyUrl, k.company), plan: supabaseMirrorPlanSource(c as any, k.companyKey), tickMs: k.mirrorTickMs,
+    store, tally: tallyMirrorReads(k.tallyUrl, k.company), plan: supabaseMirrorPlanSource(c as any, k.companyKey), tickMs: mirrorTimerMs(k.mirrorTickMs, changeWatcherOn(env)),
     queueBusy: () => queue.status.busy, log: (l) => log(`[primary mirror] ${l}`), journal,
     /* D-M.281: the sync-health row the web's sync log already reads (tally_sync_history, success false), so a hold is seen in the app. */
     health: async (n) => {
@@ -663,7 +701,7 @@ function startPrimaryModeInner(tallyUrl: string, env: Env, deps: PrimaryDeps): P
     },
   });
   const housekeeping = new PrimaryHousekeeping({ client: c, journal, log: (l) => log(`[primary housekeeping] ${l}`) });
-  log(`📒 [primary] single-primary mode: machine ${k.machine}, company pinned by GUID ${primaryGuid(env).slice(0, 8)}..., queue every ${k.queuePollMs / 1000} s, mirror every ${k.mirrorTickMs / 60000} min. The database switches live_claims and live_mirror decide whether any work is handed out.`);
+  log(`📒 [primary] single-primary mode: machine ${k.machine}, company pinned by GUID ${primaryGuid(env).slice(0, 8)}..., queue every ${k.queuePollMs / 1000} s, mirror every ${mirrorTimerMs(k.mirrorTickMs, changeWatcherOn(env)) / 60000} min${changeWatcherOn(env) ? " (and whenever the change watcher sees Tally move)" : ""}. The database switches live_claims and live_mirror decide whether any work is handed out.`);
   queue.start();
   try { mirror.start(); } catch (e) { queue.stop(); throw e; }
   housekeeping.start();
@@ -672,6 +710,8 @@ function startPrimaryModeInner(tallyUrl: string, env: Env, deps: PrimaryDeps): P
   const wakeHandle = deps.client ? null : startQueueWake({ wake: () => queue.wake(), log: (l) => log(`[primary queue] ${l}`) });
   return {
     stop: () => { queue.stop(); mirror.stop(); housekeeping.stop(); wakeHandle?.stop(); },
+    nudgeMirror: () => mirror.nudge(),
+    isBusy: () => queue.status.busy || mirror.status.busy,
     status: () => ({ mode: "primary", company: k.company, machine: k.machine, queue: queue.status, mirror: mirror.status, housekeeping: housekeeping.status, agent: agent.status }),
   };
 }

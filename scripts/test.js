@@ -367,6 +367,19 @@ test('Gate G5: every Tally request passes the allowlist (server/scripts/test-tal
 });
 
 
+// ── P2.1: the change watcher (counter moves drive the scans; CHANGE_WATCHER=off keeps the timed ones) ──
+// Pure: a fake Tally and a fake clock, no socket. Needs server/node_modules.
+test('P2.1: the change watcher passes its offline suite (server/scripts/test-change-watcher.ts)', () => {
+  const tsx = join('server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  assert(existsSync(tsx), 'server/node_modules is missing - run: cd server && npm ci');
+  try {
+    execSync(`node "${tsx}" server/scripts/test-change-watcher.ts`, { stdio: 'pipe' });
+  } catch (e) {
+    const out = (e.stdout?.toString() ?? '').split(String.fromCharCode(10)).filter((l) => /FAIL|REAL SOCKET|passed,/.test(l)).join(String.fromCharCode(10));
+    throw new Error('change watcher suite failed: ' + (out || e.message));
+  }
+});
+
 // ── Results ────────────────────────────────────────────────────────────────
 console.log(`\n${YELLOW}═══════════════════════════════════════${RESET}`);
 console.log(` Results: ${GREEN}${passed} passed${RESET}  ${RED}${failed} failed${RESET}`);

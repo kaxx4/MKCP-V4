@@ -20,6 +20,8 @@ One Electron process (`server/src/index.ts`), three jobs:
 
 All of these are in `server/src/services/`. Target layout (moves happen per batch, hand-off file 14 section g): `server/src/tally/` transport, `guard/`, `push/`, `mirror/`, `reports/`, `gst/`, `files/`, `supabase/`. Every folder will have a README; every module starts with a `JOB:` header.
 
+**The change watcher (P2.1, 1-Dec-2026)** is `services/changeWatcher.ts`: every 3 s it reads Tally's two change counters (`tallyCounters.ts`, a Company collection with `Name`, `AltVchId`, `AltMstId`, 10 s timeout, 7 to 11 ms) and, when one moves and then stays quiet for 3 s (15 s cap), asks the old mirror (`RealtimeSync.nudge(side)`) and the ERP mirror loop (`PrimaryMirrorLoop.nudge()`) for one scan each. While it runs, `RealtimeSync` is "watched": no blind voucher scans, only a nudge or a 30-minute safety tick, and the ERP mirror loop's own timer stretches to 30 minutes. It reads nothing while a push, a person's sync, a mirror run or a scan holds Tally, and a failed read never triggers a scan (back-off 3, 6, 12 ... 60 s). Deletions move neither counter (P2.2). `CHANGE_WATCHER=off` restores the timed scans exactly. Proof (offline, fake Tally and fake clock): `npx tsx server/scripts/test-change-watcher.ts`; the request is also in `test-tally-request-allowlist.ts`. Status: `GET /api/realtime/status` carries a `watcher` block and per-reason scan counts (`voucherChecksBy`).
+
 ## Commands
 
 ```bash

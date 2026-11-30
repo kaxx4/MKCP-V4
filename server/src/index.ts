@@ -11,6 +11,8 @@ import { SyncOrchestrator } from "./services/syncOrchestrator.js";
 import { ChangeDetector } from "./services/changeDetector.js";
 import { SupabaseSync } from "./services/supabaseSync.js";
 import { RealtimeSync } from "./services/realtimeSync.js";
+import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
+import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy } from "./services/tallyBusy.js";
 import { startRefreshListener } from "./services/refreshListener.js";
@@ -725,6 +727,30 @@ let primary: PrimaryHandle | null = null;
 let preflightReporter: PreflightReporter | null = null;
 
 /**
+ * P2.1: the change watcher. It reads Tally's two change counters every 3 s and, when one moves, asks the old mirror (`realtime`) and the ERP
+ * mirror loop (`primary`) for one scan each, so neither scans Tally blind. Off with CHANGE_WATCHER=off (today's timed scans). It reads only
+ * while something is listening (the old mirror running, or the primary mode started) and stands down while anything else holds Tally.
+ */
+let watcher: ChangeWatcher | null = null;
+function watchedCompany(): string | null {
+  return realtime.getStatus().company ?? (primary ? primary.status().company : null);
+}
+function startChangeWatcher(): void {
+  if (watcher) return;
+  if (!changeWatcherOn()) { console.log("[watcher] CHANGE_WATCHER=off: timed scans, exactly as before"); return; }
+  watcher = new ChangeWatcher({
+    read: () => readCounters(TALLY, watchedCompany() ?? ""),
+    nudge: (side) => realtime.nudge(side),
+    kickMirror: () => primary?.nudgeMirror(),
+    busy: () => isTallyBusy() || realtime.isBusy() || !!primary?.isBusy(),
+    active: () => watchedCompany() !== null && (realtime.getStatus().running || primary !== null),
+    onMastersCounter: (ok) => realtime.setMastersCounter(ok),
+  });
+  realtime.setWatched(true);
+  watcher.start();
+}
+
+/**
  * D-M.286: the office PC provisions itself (officeProvision.ts) and reports its own preflight (primaryPreflight.ts). Both are OFF on a sandbox and
  * whenever MKCP_PRIMARY_MODE is explicitly off. Nobody types anything on the office PC: if the primary mode is not on yet, the agent proves it is the
  * office PC (the company open in Tally carries the office GUID), writes its own settings into the app's .env, stops the old push agent and starts the
@@ -803,6 +829,7 @@ const httpServer = app.listen(PORT, BIND_HOST, () => {
      missing setting. The database switches live_claims and live_mirror still decide whether any work is handed out. */
   primary = startPrimaryMode(TALLY);
   startOfficeBoot();
+  startChangeWatcher();
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {
@@ -1138,7 +1165,7 @@ app.post("/api/realtime/nudge", (_req, res) => {
   realtime.nudge();
   res.json(realtime.getStatus());
 });
-app.get("/api/realtime/status", (_req, res) => res.json(realtime.getStatus()));
+app.get("/api/realtime/status", (_req, res) => res.json({ ...realtime.getStatus(), watcher: watcher ? watcher.status : null }));
 
 app.post("/api/realtime/start", async (_req, res) => {
   await realtime.start();

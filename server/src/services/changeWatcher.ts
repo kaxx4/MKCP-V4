@@ -1,0 +1,252 @@
+/**
+ * JOB: watch Tally's two change counters and tell the mirrors to look, so nobody scans Tally blind (P2.1, owner 29-Nov-2026: "if you can
+ * detect what's changing and sync automatically, that should remove the daily periodic syncs").
+ *
+ * ── Why ───────────────────────────────────────────────────────────────────
+ * Tally's port is single-threaded. Before this, two loops scanned it on a timer whether or not anything had changed: the old mirror
+ * (`RealtimeSync`, a full voucher scan of about 4.7 s every minute or so, backing off to every 5 minutes) and the ERP mirror
+ * (`PrimaryMirrorLoop`, 256 incrementals a day at 18 s each). The company object already carries two counters, AltVchId (any voucher
+ * create or edit) and AltMstId (any master create or edit), and a read of both takes 7 to 11 ms (29-Nov-2026 probe). So: read the
+ * counters every 3 s, and only when one moves, scan.
+ *
+ * ── What it does ──────────────────────────────────────────────────────────
+ *  1. Every `pollMs` (3 s) it reads both counters with `readCounters()` (statusRoutine.ts: a Company collection, named fields, 10 s
+ *     timeout). The first good read is the baseline and triggers nothing.
+ *  2. A counter that differs from the last one is a move. Moves are batched: the watcher waits `debounceMs` (3 s) after the LAST move
+ *     (each further move restarts the wait), but never longer than `capMs` (15 s) after the FIRST, then asks for ONE scan of the side
+ *     that moved: `RealtimeSync.nudge(side)` and the ERP mirror loop's `nudge()`. The scans themselves read above their own cursors.
+ *     Just before asking, it looks at the counters once more, so an edit that landed since the last poll restarts the wait.
+ *  3. It stands down while anything else holds Tally (a push, a person's Sync now, either mirror mid-run, a scan in flight): no read
+ *     is sent, and a trigger that falls due meanwhile waits until the flag clears. A move made meanwhile is still seen afterwards,
+ *     because the comparison is with the last value seen, not with a clock.
+ *  4. A failed read (no answer, a timeout, a reply with no voucher counter) never triggers anything. It backs off 3 s, 6 s, 12 s ...
+ *     capped at 60 s, and the first good read after it compares with the last good value, so a move made during an outage is still seen.
+ *
+ * ── What it cannot see ────────────────────────────────────────────────────
+ * A deletion moves neither counter (P2.2 finds those). The 30-minute safety tick in `RealtimeSync` and the nightly sync stay as the
+ * floor under this watcher.
+ *
+ * ── Rollback ──────────────────────────────────────────────────────────────
+ * CHANGE_WATCHER=off (see `changeWatcherOn`): the watcher is never started, `RealtimeSync` is never told to stop its timed scans, and the
+ * ERP mirror loop keeps its own timer. Today's behaviour exactly. Offline proof: scripts/test-change-watcher.ts.
+ *
+ * Reads only. Never sends a write, never sends a type or method that statusRoutine has not already proved against Tally.
+ */
+import type { TallyCounters } from "./statusRoutine.js";
+
+/** Which side of the books moved. */
+export type Side = "vouchers" | "masters" | "both";
+
+/** True unless CHANGE_WATCHER=off. Read when the agent starts (and by the ERP mirror loop to decide whether to stretch its timer), never at import. */
+export function changeWatcherOn(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.CHANGE_WATCHER ?? "on").trim().toLowerCase() !== "off";
+}
+
+export interface WatcherOptions {
+  /** How often the counters are read. */
+  pollMs: number;
+  /** Quiet time after the last move before a scan is asked for. */
+  debounceMs: number;
+  /** The longest a scan is held back after the first move of a burst. */
+  capMs: number;
+  /** The longest wait between reads after repeated failures. */
+  backoffMaxMs: number;
+  /** How soon a trigger that fell due while Tally was busy is tried again. */
+  busyRetryMs: number;
+}
+
+export function watcherOptions(env: Record<string, string | undefined> = process.env): WatcherOptions {
+  const n = (v: string | undefined, d: number, min: number) => { const x = Number(v); return Number.isFinite(x) && x >= min ? x : d; };
+  return {
+    pollMs: n(env.CHANGE_WATCHER_POLL_MS, 3_000, 250),
+    debounceMs: n(env.CHANGE_WATCHER_DEBOUNCE_MS, 3_000, 0),
+    capMs: n(env.CHANGE_WATCHER_CAP_MS, 15_000, 0),
+    backoffMaxMs: 60_000,
+    busyRetryMs: 1_000,
+  };
+}
+
+/** The wait before the next read after `fails` failures in a row: the poll gap, doubling each time, never past `maxMs` (3, 6, 12, 24, 48, 60 s). Pure. */
+export function watcherBackoffMs(fails: number, pollMs: number, maxMs: number): number {
+  if (fails <= 0) return pollMs;
+  return Math.min(maxMs, pollMs * 2 ** Math.min(fails - 1, 20));
+}
+
+export interface WatcherDeps {
+  /** One counter read. Throws when Tally gives no answer. */
+  read: () => Promise<TallyCounters>;
+  /** Ask the old mirror to scan this side once (RealtimeSync.nudge). */
+  nudge: (side: Side) => void;
+  /** Ask the ERP mirror loop for one pass (PrimaryMirrorLoop.nudge). Absent: nothing to ask. */
+  kickMirror?: () => void;
+  /** True while anything else holds Tally: a push, a person's sync, a mirror run, a scan in flight. */
+  busy: () => boolean;
+  /** False while nothing is listening (no mirror loop running): no read is sent. Default: always true. */
+  active?: () => boolean;
+  /** Told whether Tally's reply carried a master counter, so a reply without one can send masters back to the old per-tick poll. */
+  onMastersCounter?: (available: boolean) => void;
+  log?: (l: string) => void;
+  /** For tests with a fake clock. */
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (h: unknown) => void;
+}
+
+export interface WatcherStatus {
+  running: boolean;
+  polls: number;
+  lastReadAt: string | null;
+  lastError: string | null;
+  /** Failed reads in a row. */
+  fails: number;
+  counters: TallyCounters | null;
+  /** False when a good reply carried no AltMstId: masters then fall back to the old cheap poll. */
+  mastersCounter: boolean;
+  skipped: { busy: number; idle: number };
+  /** Scans asked for, by side. */
+  triggers: { vouchers: number; masters: number; both: number };
+  /** What is waiting to be asked for after the quiet time, or null. */
+  pending: { side: Side; fireInMs: number } | null;
+}
+
+export class ChangeWatcher {
+  readonly status: WatcherStatus = {
+    running: false, polls: 0, lastReadAt: null, lastError: null, fails: 0, counters: null, mastersCounter: true,
+    skipped: { busy: 0, idle: 0 }, triggers: { vouchers: 0, masters: 0, both: 0 }, pending: null,
+  };
+  private pollTimer: unknown = null;
+  private fireTimer: unknown = null;
+  private last: TallyCounters | null = null;
+  private moved = { vouchers: false, masters: false };
+  private firstMoveAt = 0;
+  private lastMoveAt = 0;
+  private fireAt = 0;
+  private reading = false;
+
+  constructor(private deps: WatcherDeps, private o: WatcherOptions = watcherOptions()) {}
+
+  private now(): number { return (this.deps.now ?? Date.now)(); }
+  private log(l: string): void { (this.deps.log ?? ((x: string) => console.log(`[watcher] ${x}`)))(l); }
+  private set(fn: () => void, ms: number): unknown {
+    if (this.deps.setTimer) return this.deps.setTimer(fn, ms);
+    const t = setTimeout(fn, ms);
+    t.unref?.();
+    return t;
+  }
+  private clear(h: unknown): void {
+    if (h === null) return;
+    if (this.deps.clearTimer) this.deps.clearTimer(h); else clearTimeout(h as ReturnType<typeof setTimeout>);
+  }
+
+  start(): void {
+    if (this.status.running) return;
+    this.status.running = true;
+    this.pollTimer = this.set(() => void this.loop(), 0);
+  }
+
+  stop(): void {
+    this.status.running = false;
+    this.clear(this.pollTimer); this.pollTimer = null;
+    this.clear(this.fireTimer); this.fireTimer = null;
+    this.status.pending = null;
+  }
+
+  private async loop(): Promise<void> {
+    if (!this.status.running) return;
+    await this.pollOnce();
+    if (!this.status.running) return;
+    this.pollTimer = this.set(() => void this.loop(), watcherBackoffMs(this.status.fails, this.o.pollMs, this.o.backoffMaxMs));
+  }
+
+  /** One look at the counters. Never throws. Exposed for tests. */
+  async pollOnce(): Promise<"busy" | "idle" | "error" | "ok"> {
+    if (this.reading) return "busy";
+    if (this.deps.active && !this.deps.active()) { this.status.skipped.idle++; return "idle"; }
+    if (this.deps.busy()) { this.status.skipped.busy++; return "busy"; }
+    this.reading = true;
+    this.status.polls++;
+    let cur: TallyCounters;
+    try {
+      cur = await this.deps.read();
+      if (cur.vouchers === null) throw new Error("Tally's reply carried no voucher counter");
+    } catch (e) {
+      this.status.fails++;
+      this.status.lastError = (e as Error).message.slice(0, 200);
+      if (this.status.fails === 1) this.log(`counter read failed: ${this.status.lastError}; backing off, no scan asked for`);
+      return "error";
+    } finally { this.reading = false; }
+    if (this.status.fails > 0) this.log(`counter read is back after ${this.status.fails} failure(s)`);
+    this.status.fails = 0;
+    this.status.lastError = null;
+    this.status.lastReadAt = new Date(this.now()).toISOString();
+    this.status.counters = cur;
+    const mastersOk = cur.masters !== null;
+    if (mastersOk !== this.status.mastersCounter) { this.status.mastersCounter = mastersOk; this.deps.onMastersCounter?.(mastersOk); }
+    if (!this.last) {
+      this.last = cur;
+      this.deps.onMastersCounter?.(mastersOk);
+      this.log(`baseline: vouchers ${cur.vouchers}, masters ${cur.masters ?? "not reported"}`);
+      return "ok";
+    }
+    const vMoved = cur.vouchers !== this.last.vouchers;
+    const mMoved = mastersOk && this.last.masters !== null && cur.masters !== this.last.masters;
+    if (vMoved || mMoved) {
+      const t = this.now();
+      if (!this.moved.vouchers && !this.moved.masters) this.firstMoveAt = t;
+      this.lastMoveAt = t;
+      this.moved.vouchers ||= vMoved;
+      this.moved.masters ||= mMoved;
+      this.log(`${vMoved ? `vouchers ${this.last.vouchers} to ${cur.vouchers}` : ""}${vMoved && mMoved ? ", " : ""}${mMoved ? `masters ${this.last.masters} to ${cur.masters}` : ""}`);
+      this.arm();
+    }
+    this.last = { vouchers: cur.vouchers, masters: mastersOk ? cur.masters : this.last.masters };
+    return "ok";
+  }
+
+  /** (Re)start the quiet-time wait: `debounceMs` after the last move, no later than `capMs` after the first. */
+  private arm(): void {
+    this.clear(this.fireTimer);
+    const due = Math.min(this.lastMoveAt + this.o.debounceMs, this.firstMoveAt + this.o.capMs);
+    this.fireAt = due;
+    this.fireTimer = this.set(() => void this.fire(), Math.max(0, due - this.now()));
+    this.syncPending();
+  }
+
+  private syncPending(): void {
+    const side = this.pendingSide();
+    this.status.pending = side ? { side, fireInMs: Math.max(0, this.fireAt - this.now()) } : null;
+  }
+
+  private pendingSide(): Side | null {
+    const { vouchers, masters } = this.moved;
+    return vouchers && masters ? "both" : vouchers ? "vouchers" : masters ? "masters" : null;
+  }
+
+  /**
+   * The quiet time is up. One more look at the counters first: an edit that landed since the last poll restarts the wait (so a burst of edits
+   * three seconds apart is still one scan, whatever the timers' jitter), unless the cap has been reached, which asks for the scan regardless.
+   * Busy, or the look failing, leaves the scan waiting and tries again; nothing is asked for on a failed read.
+   */
+  private async fire(): Promise<void> {
+    this.fireTimer = null;
+    if (!this.status.running || !this.pendingSide()) return;
+    const again = (ms: number) => { this.fireTimer = this.set(() => void this.fire(), ms); };
+    if (this.deps.busy()) { again(this.o.busyRetryMs); return; }   // the scan, when it runs, covers everything above the cursor, this move included
+    const lastBefore = this.lastMoveAt;
+    const r = await this.pollOnce();
+    if (!this.status.running) return;
+    if (r === "error") { again(watcherBackoffMs(this.status.fails, this.o.pollMs, this.o.backoffMaxMs)); return; }
+    if (r !== "ok") { again(this.o.busyRetryMs); return; }
+    const capReached = this.now() >= this.firstMoveAt + this.o.capMs;
+    if (this.lastMoveAt !== lastBefore && !capReached) return;     // more edits: pollOnce restarted the wait
+    this.clear(this.fireTimer); this.fireTimer = null;
+    const side = this.pendingSide();
+    if (!side) return;
+    this.moved = { vouchers: false, masters: false };
+    this.status.pending = null;
+    this.status.triggers[side]++;
+    this.log(`quiet for ${this.o.debounceMs} ms (or ${this.o.capMs} ms of edits): one scan asked for (${side})`);
+    try { this.deps.nudge(side); } catch (e) { this.log(`nudge failed: ${(e as Error).message}`); }
+    if (this.deps.kickMirror) { try { this.deps.kickMirror(); } catch (e) { this.log(`mirror kick failed: ${(e as Error).message}`); } }
+  }
+}

@@ -37,6 +37,8 @@ export const OFFLINE: string[][] = [
   // Rebuild task 1-5, next batch (6-Nov-2026): report jobs left by a stopped agent (E3, E6).
   ["test-report-resume.ts"],
   ["test-postgrest-in-list.ts"],
+  // P2.1 (1-Dec-2026): the change watcher drives the scans; CHANGE_WATCHER=off keeps today's timed ones. Pure, fake Tally and fake clock.
+  ["test-change-watcher.ts"], ["test-alter-id-read.ts"],
 ];
 export const LIVE: string[][] = [
   ["test-push-guard.ts", "--live", "--push"], ["test-edge-cases.ts"], ["test-push-fidelity-sandbox.ts", "--push"],
