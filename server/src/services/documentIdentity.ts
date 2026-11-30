@@ -4,7 +4,9 @@
  * ALTERED the first party's voucher) happened in a type the counter does not number and that is not party-keyed, so `numberTakenBy`
  * (voucherSeries.ts) never looked at it: that check covers the counter's types (Sales, Payment, Receipt, Contra, Journal, Stock Journal) and
  * Purchase and Debit Note. This covers every other type that carries a number (Delivery Note, Sales Order, Sales Order Note, Credit Note,
- * Purchase Order, Receipt Note and the rest): the same number, for the same type, in the same financial year, is taken, for ANY party.
+ * Purchase Order, Receipt Note and the rest). WHO numbers the type decides what "taken" means (review M3): a type WE number (Delivery Note, Sales Order,
+ * Sales Order Note, Purchase Order) is taken by its number alone, for ANY party, in the same financial year; a type a supplier or the counterparty numbers
+ * (Credit Note, Receipt Note, Rejections, Job Work, Material In and Out) repeats across parties by nature, so it is taken only by the SAME party.
  *
  * Drift from the plan: v3 says "refuse when a mirror voucher with the same number and a DIFFERENT REMOTEID exists". Tally does not export a
  * REMOTEID (it renders the voucher's GUID in that place, remoteId.ts), so the agent cannot read the other voucher's REMOTEID at all. It judges
@@ -19,15 +21,22 @@ import { financialYearOf } from "./remoteId.js";
 import { indiaDateOf, type TakenVoucher } from "./voucherSeries.js";
 
 const clean = (s: string | null | undefined): string => String(s ?? "").trim().toUpperCase();
+const partyOf = (s: string | null | undefined): string => String(s ?? "").replace(/\s+/g, " ").trim().toUpperCase();
+
+/** The types the ERP gives numbers to itself. Everything else that carries a number is numbered by the other side. */
+const NUMBERED_BY_US = new Set(["delivery note", "sales order", "sales order note", "purchase order"]);
+export const numberedByUs = (voucherType: string): boolean => NUMBERED_BY_US.has(String(voucherType ?? "").trim().toLowerCase());
 const isoDay = (s: string | null | undefined): s is string => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
 
 /**
  * The number found in Tally that this Create would collide with, or null. `taken` is the list for the payload's own type (the reader asks Tally by
- * type name), so only the number and the year are compared here; the party is deliberately NOT compared.
+ * type name), so the number and the year are compared here; the party is compared only with `sameParty` (a supplier-numbered type). When the party
+ * cannot be told on either side the row counts as taken, never as free.
  */
 export function documentNumberHeld(
-  p: { voucherType: string; voucherNumber?: string | null; date?: string | null },
+  p: { voucherType: string; voucherNumber?: string | null; date?: string | null; partyLedgerName?: string | null },
   taken: ReadonlyArray<string | TakenVoucher>,
+  opts: { sameParty?: boolean } = {},
 ): string | null {
   const number = clean(p.voucherNumber);
   if (!number) return null;
@@ -36,12 +45,17 @@ export function documentNumberHeld(
     const t: TakenVoucher = typeof row === "string" ? { number: row } : row;
     if (clean(t.number) !== number) continue;
     if (isoDay(t.date) && financialYearOf(t.date) !== fy) continue;
+    if (opts.sameParty) {
+      const mine = partyOf(p.partyLedgerName), theirs = partyOf(t.party);
+      if (mine && theirs && mine !== theirs) continue;
+    }
     return String(t.number);
   }
   return null;
 }
 
 /** The words a job fails with when its number is held. Plain English; says that nothing was sent. */
-export function numberHeldWords(p: { voucherType: string; voucherNumber?: string | null }, heldAs: string): string {
+export function numberHeldWords(p: { voucherType: string; voucherNumber?: string | null; partyLedgerName?: string | null }, heldAs: string, sameParty = false): string {
+  if (sameParty) return `Not sent: ${p.voucherType} ${String(p.voucherNumber ?? "").trim()} from ${String(p.partyLedgerName ?? "").trim()} is already in Tally this year (as ${heldAs}). Nothing is in the books from this job.`;
   return `Not sent: ${p.voucherType} number ${String(p.voucherNumber ?? "").trim()} is already used in Tally (as ${heldAs}). Pushing it would overwrite that voucher or double it. Nothing is in the books from this job.`;
 }

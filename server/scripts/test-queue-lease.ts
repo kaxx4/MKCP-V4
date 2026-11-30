@@ -286,13 +286,14 @@ function agentFor(m: ReturnType<typeof memErpQueue>, sim: SimTally, j = journal(
   // 1-4: a number Tally already holds blocks the Create, before `sent`
   {
     const m = memErpQueue(); const sim = new SimTally();
-    const taken = m.add(pl(31)), free = m.add(pl(32)), unread = m.add(pl(33));
+    /* the numbers of a type are read once per run now (P1.3 review M4), so the unreadable one is a type of its own */
+    const taken = m.add(pl(31)), free = m.add(pl(32)), unread = m.add({ ...pl(33), voucherType: "Receipt Note" } as VoucherPayload & { label: string });
     const sale = m.add({ ...pl(34), voucherType: "Sales", voucherNumber: "ZZTEST34/S1", remoteId: "MKCP|SALES|ZZTEST34/S1" });
     const tally: Record<string, string[]> = { Contra: [String(pl(31).voucherNumber).toLowerCase()], Sales: ["ZZTEST34/S1"] };
     let reads = 0;
     const a = agentFor(m, sim, journal(), { taken: async (_c, t) => {
       reads++;
-      if (reads === 3) throw new Error("simulated: Tally did not answer");
+      if (t === "Receipt Note") throw new Error("simulated: Tally did not answer");
       return tally[t] ?? [];
     } });
     await a.runOnce(4);
@@ -321,11 +322,11 @@ function agentFor(m: ReturnType<typeof memErpQueue>, sim: SimTally, j = journal(
     const b3 = m.add(bill(43, "ZZ TEST SUPPLIER A", "ZZTEST41/B"));
     const credit = m.add({ ...pl(44), voucherType: "Credit Note", voucherNumber: "ZZTEST44/1" } as VoucherPayload & { label: string });
     const contra = m.add(pl(45));
-    const unread = m.add(pl(46));
+    const unread = m.add({ ...pl(46), voucherType: "Receipt Note" } as VoucherPayload & { label: string });
     let asked: string[] = [];
     const a = agentFor(m, sim, journal(), { taken: async (_c, t) => {
       asked.push(t);
-      if (t === "Contra" && asked.filter((x) => x === "Contra").length === 2) throw new Error("simulated: Tally did not answer");
+      if (t === "Receipt Note") throw new Error("simulated: Tally did not answer");
       return t === "Contra" ? [String(pl(45).voucherNumber)] : (tallyBills as Record<string, Array<{ number: string; party: string; date: string }>>)[t] ?? [];
     } });
     await a.runOnce(6);
