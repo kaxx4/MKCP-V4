@@ -334,7 +334,8 @@ function agentFor(m: ReturnType<typeof memErpQueue>, sim: SimTally, j = journal(
       `${st(b1).state} ${st(b1).error ?? ""} / ${st(b2).state} ${st(b2).error ?? ""}`);
     ok("H1 the same supplier repeating its own bill number is refused before sent", st(b3).state === "failed" && /from ZZ TEST SUPPLIER A is already in Tally/.test(String(st(b3).error))
       && !sim.books.has(String(bill(43, "ZZ TEST SUPPLIER A", "ZZTEST41/B").remoteId)), String(st(b3).error));
-    ok("H1 a type the ERP never numbers is not number-checked (Tally is not asked)", st(credit).state === "succeeded" && !asked.includes("Credit Note"), asked.join(","));
+    /* P1.3 (1-Dec-2026) changed this rule on purpose: a type the counter does not number is now checked by number, type and year (documentIdentity.ts). A free number still passes. */
+    ok("P1.3 a Credit Note with a free number passes, and Tally is asked for its numbers first", st(credit).state === "succeeded" && asked.includes("Credit Note"), asked.join(","));
     ok("M2 a refusal for a taken number says number_taken, so a resend takes a fresh one",
       (st(contra).result as Record<string, unknown> | null)?.number_taken === true && (st(contra).result as Record<string, unknown>)?.number === pl(45).voucherNumber);
     ok("M2 a refusal because Tally could not be read says number_unread, not number_taken",
