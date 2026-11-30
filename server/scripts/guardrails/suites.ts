@@ -17,7 +17,7 @@ const server = join(here, "..", "..");
 export const OFFLINE: string[][] = [
   ["test-push-guard.ts", "--offline"], ["test-party-identity-xml.ts"], ["test-gstr-exceptions.ts"],
   ["test-gate-recovery.ts"], ["test-place-of-supply.ts"], ["test-line-gst-source.ts"], ["test-stock-item-gst.ts"],
-  ["test-tally-request.ts"], ["test-response-parsers.ts"], ["test-tally-role.ts"], ["test-offline-mode.ts"],
+  ["test-tally-request.ts"], ["test-tally-request-allowlist.ts"], ["test-response-parsers.ts"], ["test-tally-role.ts"], ["test-offline-mode.ts"],
   ["test-phantom-master-guard.ts"], ["test-price-gst-daily-sync.ts"], ["test-price-list-signal.ts"], ["test-price-log.ts"],
   ["test-sync-history-changed.ts"], ["test-mirror-signal-dedupe.ts"], ["test-bank-narrations.ts"],
   // Local line (1-Oct-2026), joined at the merge: XML helper, Money-entry read-back, push-date guard, cash buyer.

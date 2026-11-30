@@ -351,6 +351,21 @@ test("electron.js has one port constant, read from PORT like the server", () => 
   assert(literal === 1, '3100 literal appears ' + literal + ' times, expected only the default in SERVER_PORT');
 });
 
+// ── Gate G5: the Tally request allowlist (rebuild task P0.6) ───────────────
+// Builds every request type through the real builders and fails on a wildcard in a fetch
+// list, a dated voucher or ledger read that fetches everything, or a collection id or object
+// TYPE outside the allowlist. Pure: it never connects to Tally or Supabase. Needs server/node_modules.
+test('Gate G5: every Tally request passes the allowlist (server/scripts/test-tally-request-allowlist.ts)', () => {
+  const tsx = join('server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  assert(existsSync(tsx), 'server/node_modules is missing - run: cd server && npm ci');
+  try {
+    execSync(`node "${tsx}" server/scripts/test-tally-request-allowlist.ts`, { stdio: 'pipe' });
+  } catch (e) {
+    const out = (e.stdout?.toString() ?? '').split(String.fromCharCode(10)).filter((l) => /FAIL|REAL SOCKET|passed,/.test(l)).join(String.fromCharCode(10));
+    throw new Error('request allowlist failed: ' + (out || e.message));
+  }
+});
+
 
 // ── Results ────────────────────────────────────────────────────────────────
 console.log(`\n${YELLOW}═══════════════════════════════════════${RESET}`);
