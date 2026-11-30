@@ -5,7 +5,8 @@
  *
  * Who numbers a type decides what "taken" means (review M3): the types WE number (Delivery Note, Sales Order, Sales Order Note, Purchase Order) are
  * taken by number alone, for any party; a type a supplier or the counterparty numbers (Credit Note, Receipt Note, Rejections, Job Work) is taken only by
- * the same party. The taken numbers of a type are read once per run and every Create that lands is added to what was read (review M4).
+ * the same party. Tally's numbers of a type are read FRESH for every job that needs them (second review, item 4: a list kept between jobs would be stale the
+ * moment another machine or a person typed a voucher, so no list is kept); a read that fails stops the push.
  *
  *   npx tsx server/scripts/test-document-identity.ts
  */
@@ -79,7 +80,7 @@ const noWait = async () => {};
     const unreadRj = m.add(base(9, "Rejections In", "ZZTESTRJ9/1", "ZZ TEST PARTY B"));    // Tally cannot be read
     const alterDn = m.add({ ...base(10, "Delivery Note", "ZZTESTDN10/1", "ZZ TEST PARTY A"), action: "Alter" } as VoucherPayload & { label: string });
     const sameA = m.add(base(11, "Delivery Note", "ZZTESTDN11/1", "ZZ TEST PARTY A"));     // free in Tally; the next job takes the same number
-    const sameB = m.add({ ...base(12, "Delivery Note", "ZZTESTDN11/1", "ZZ TEST PARTY B"), remoteId: "MKCP|Delivery Note|ZZTESTDN11/1|2026-27|B" } as VoucherPayload & { label: string });     // refused because the job before it landed (the cache learns it)
+    const sameB = m.add({ ...base(12, "Delivery Note", "ZZTESTDN11/1", "ZZ TEST PARTY B"), remoteId: "MKCP|Delivery Note|ZZTESTDN11/1|2026-27|B" } as VoucherPayload & { label: string });     // refused because the job before it landed (Tally is read again for each job)
     const tally: Record<string, Array<{ number: string; party: string; date: string }>> = {
       "Delivery Note": [
         { number: "ZZTESTDN1/1", party: "ZZ TEST PARTY A", date: day },
@@ -94,7 +95,12 @@ const noWait = async () => {};
     const asked: string[] = [];
     const a = new ErpJobAgent({
       queue: m.queue, journal: new Journal(join(dir, `j${++jn}.jsonl`)), company: COMPANY,
-      push: (c, p) => sim.push("sim", c, p),
+      /* a voucher that lands is in Tally for the next read, as it is in the real one */
+      push: async (c, p) => {
+        const r = await sim.push("sim", c, p);
+        if (r.ok) (tally[p.voucherType] ??= []).push({ number: String(p.voucherNumber), party: String(p.partyLedgerName), date: day });
+        return r;
+      },
       find: async (_c, p) => Array.from({ length: sim.books.get(String(p.remoteId)) ?? 0 }, (_, i) => ({ masterId: `M${i}` })),
       leaseSeconds: 90, jobLeaseSeconds: 120, wait: noWait,
       taken: async (_c, t) => { asked.push(t); if (t === "Rejections In") throw new Error("simulated: Tally did not answer"); return (tally[t] ?? []).map((x) => ({ ...x })); },
@@ -113,12 +119,12 @@ const noWait = async () => {};
     ok("last year's number is not in the way this year", st(oldYearDn).state === "succeeded", `${st(oldYearDn).state} ${st(oldYearDn).error ?? ""}`);
     ok("a failed read of Tally's numbers stops the push (could not look is never free)", st(unreadRj).state === "failed" && /could not be read/.test(String(st(unreadRj).error)) && (st(unreadRj).result as Record<string, unknown> | null)?.number_unread === true, String(st(unreadRj).error));
     ok("an Alter is not number-checked (it addresses its own voucher)", !/already used|numbers could not be read/.test(String(st(alterDn).error ?? "")), `${st(alterDn).state} ${st(alterDn).error ?? ""}`);
-    ok("Tally's numbers of a type are read ONCE per run, not once per job", ["Delivery Note", "Sales Order", "Purchase Order", "Credit Note", "Receipt Note", "Rejections In"].every((t) => asked.filter((x) => x === t).length === 1), asked.join(","));
-    ok("a number that landed earlier in the run is taken for the next job (the cache learns each Create)",
+    ok("Tally's numbers are read for EVERY job that needs them: no list is kept between jobs", asked.filter((x) => x === "Delivery Note").length === 5 && asked.filter((x) => x === "Credit Note").length === 2 && asked.filter((x) => x === "Sales Order").length === 1, asked.join(","));
+    ok("a number that landed just before is seen by the next job, because Tally is read again for it",
       st(sameA).state === "succeeded" && st(sameB).state === "failed" && /already used in Tally/.test(String(st(sameB).error)), `${st(sameA).state} / ${st(sameB).state} ${st(sameB).error ?? ""}`);
     ok("nothing is booked twice", sim.doubled().length === 0);
 
-    /* the next run reads Tally again: the cache lives for one run */
+    /* a later run reads Tally again too */
     tally["Delivery Note"]!.push({ number: "ZZTESTDN13/1", party: "ZZ TEST PARTY A", date: day });
     const later = m.add(base(13, "Delivery Note", "ZZTESTDN13/1", "ZZ TEST PARTY B"));
     const before = asked.filter((x) => x === "Delivery Note").length;
@@ -126,7 +132,7 @@ const noWait = async () => {};
     ok("the next run reads Tally again, so a number taken in the meantime is seen", asked.filter((x) => x === "Delivery Note").length === before + 1 && st(later).state === "failed" && /already used/.test(String(st(later).error)), `${st(later).state} ${st(later).error ?? ""}`);
   }
 
-  console.log("\n  A push that may have landed forgets what it knew\n");
+  console.log("\n  Even straight after a push that may have landed, each job reads Tally for itself\n");
   {
     const m = memErpQueue(); const sim = new SimTally();
     const asked: string[] = [];
@@ -140,7 +146,7 @@ const noWait = async () => {};
     const mk = (n: number, number: string) => m.add({ ...rigPayload("DOCID", n, day), voucherType: "Delivery Note", voucherNumber: number, partyLedgerName: "ZZ TEST PARTY A", remoteId: `MKCP|Delivery Note|${number}|2026-27`, label: "ZZ TEST docid" } as VoucherPayload & { label: string });
     mk(20, "ZZTESTDN20/1"); mk(21, "ZZTESTDN21/1");
     await a.runOnce(10);
-    ok("after a push that may have landed (not proven), the next job reads Tally again instead of trusting the list", asked.filter((x) => x === "Delivery Note").length === 2, asked.join(","));
+    ok("after a push that may have landed (not proven), the next job reads Tally for itself", asked.filter((x) => x === "Delivery Note").length === 2, asked.join(","));
   }
 
   console.log("\n  The reader chosen for each type\n");

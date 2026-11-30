@@ -286,7 +286,7 @@ function agentFor(m: ReturnType<typeof memErpQueue>, sim: SimTally, j = journal(
   // 1-4: a number Tally already holds blocks the Create, before `sent`
   {
     const m = memErpQueue(); const sim = new SimTally();
-    /* the numbers of a type are read once per run now (P1.3 review M4), so the unreadable one is a type of its own */
+    /* the unreadable one is a type of its own, so only that job is stopped and the others read Tally normally */
     const taken = m.add(pl(31)), free = m.add(pl(32)), unread = m.add({ ...pl(33), voucherType: "Receipt Note" } as VoucherPayload & { label: string });
     const sale = m.add({ ...pl(34), voucherType: "Sales", voucherNumber: "ZZTEST34/S1", remoteId: "MKCP|SALES|ZZTEST34/S1" });
     const tally: Record<string, string[]> = { Contra: [String(pl(31).voucherNumber).toLowerCase()], Sales: ["ZZTEST34/S1"] };

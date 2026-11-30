@@ -576,7 +576,6 @@ export class ErpJobAgent {
   async runOnce(limit = 1): Promise<RunReport> {
     if (this.running) return { held: false, stopped: "a run is already in progress on this boot", settled: [], results: [] };
     this.running = true;
-    this.takenCache.clear();   // Tally's numbers are read again at the start of every run
     /* L1 and L2: while a round runs, renew the queue lease and every job this boot
        holds on the 30 s timer, from the claim on, so a slow Tally or a long list
        never lets the lease or a job lapse between steps. */
@@ -635,7 +634,8 @@ export class ErpJobAgent {
     const ours = numberedByUs(p.voucherType);
     let list: Array<string | TakenVoucher>;
     try {
-      list = await this.takenList(company, p.voucherType);
+      /* Read fresh for every job: no list is kept between jobs (second review, item 4), so another machine's voucher or an earlier job in this run is always seen. */
+      list = [...(await this.o.taken(company, p.voucherType))];
     } catch (e) {
       return { taken: false, reason: `Not sent: Tally's ${p.voucherType} numbers could not be read to check ${number} is free (${(e as Error).message}). Nothing is in the books; send it again when Tally answers.` };
     }
@@ -646,29 +646,6 @@ export class ErpJobAgent {
       ? `Not sent: ${p.voucherType} bill ${number} from ${p.partyLedgerName} is already in Tally this year (as ${hit}). Nothing is in the books from this job.`
       : `Not sent: ${p.voucherType} number ${number} is already used in Tally (as ${hit}). Pushing it would overwrite that voucher. Nothing is in the books from this job.` };
   }
-
-  /**
-   * Tally's numbers of one type, read ONCE per run (a whole-type read is heavy: the Payment type is about 1 MB and 6 seconds) and kept for at most a minute.
-   * Each Create that lands is added (`noteTaken`), and a push that may have landed forgets the list (`forgetTaken`), so the next job reads Tally again. No
-   * date filter: the Day Book ignores SVFROMDATE, and an unescaped >= in a Tally filter silently returns zero rows, so a filter that is not already
-   * proven here would turn "could not look" into "free".
-   */
-  private takenCache = new Map<string, { at: number; list: Array<string | TakenVoucher> }>();
-  private static readonly TAKEN_TTL_MS = 60_000;
-  private takenKey(company: string, type: string): string { return `${company}\u0001${String(type ?? "").trim().toLowerCase()}`; }
-  private async takenList(company: string, type: string): Promise<Array<string | TakenVoucher>> {
-    const k = this.takenKey(company, type);
-    const hit = this.takenCache.get(k);
-    if (hit && this.o.now() - hit.at < ErpJobAgent.TAKEN_TTL_MS) return hit.list;
-    const list = [...(await this.o.taken!(company, type))];
-    this.takenCache.set(k, { at: this.o.now(), list });
-    return list;
-  }
-  private noteTaken(company: string, p: VoucherPayload): void {
-    const hit = this.takenCache.get(this.takenKey(company, p.voucherType));
-    if (hit && String(p.voucherNumber ?? "").trim()) hit.list.push({ number: String(p.voucherNumber).trim(), party: p.partyLedgerName ?? null, date: p.date ?? null });
-  }
-  private forgetTaken(company: string, p: VoucherPayload): void { this.takenCache.delete(this.takenKey(company, p.voucherType)); }
 
   /** The ISO day in India, for judging an item's GST. */
   private today(): string { return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date(this.o.now())); }
@@ -708,7 +685,6 @@ export class ErpJobAgent {
       catch (e) {
         if (e instanceof PinRefused) return await this.pinRefusedAfterSent(job, key, e);
         const msg = (e as Error).message;
-        this.forgetTaken(company, job.payload);   // it may have landed: what was read is no longer to be trusted
         this.journalOrStop({ kind: "reply-lost", jobId: job.id, error: msg, at: new Date().toISOString() });
         this.noteTallyError(msg);
         const r = await this.readBackMaster(job);
@@ -851,10 +827,6 @@ export class ErpJobAgent {
         return { id: job.id, key, outcome: s.state, detail: `no reply from Tally (${msg}); ${s.how}`, masterId: s.masterId };
       }
       const outcome = outcomeOf(res);
-      if ((job.payload.action ?? "Create") === "Create") {
-        if (outcome === "succeeded") this.noteTaken(company, job.payload);
-        else if (outcome !== "failed") this.forgetTaken(company, job.payload);   // uncertain or stored differently: it may be in the books
-      }
       const bookedNumber = bookedNumberOf(res, job.payload);
       this.journalOrStop({ kind: "reply", jobId: job.id, outcome, stage: res.stage, masterId: res.voucherId, bookedNumber,
         errors: res.errors, differences: res.differences, at: new Date().toISOString() });
