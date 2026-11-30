@@ -33,9 +33,9 @@
  *
  * ── Watched mode (P2.1, 1-Dec-2026) ──────────────────────────────────────
  * When the change watcher (changeWatcher.ts) is running it reads Tally's two change counters every 3 s and calls `nudge(side)` when one
- * moves. `setWatched(true)` then ends the blind scans above: a voucher scan runs only when a nudge asked for one, or when
- * `safetyMs` (30 minutes) has passed since the last one; the masters poll likewise (unless Tally's reply carries no master counter, in
- * which case masters stay on the old cheap per-tick poll). A nudge runs its scan at once instead of waiting for the next 30 s tick.
+ * moves. `setWatched(true)` then ends the blind VOUCHER scans above: a voucher scan runs only when a nudge asked for one, or when
+ * `safetyMs` (30 minutes) has passed since the last one. Masters keep their own cheap per-tick poll (0.12 s; the master counter AltMstId is
+ * not proved, see tallyCounters.ts). A nudge runs its scan at once instead of waiting for the next 30 s tick.
  * `setWatched(false)`, or never calling it (CHANGE_WATCHER=off), is today's timed behaviour exactly.
  */
 import { tallyPost } from "../tally.js";
@@ -114,12 +114,10 @@ export interface RealtimeStatus {
   watched: boolean;
   /** Voucher checks made, by what asked for them: "timed" (today's blind schedule), "trigger" (a counter move or a nudge), "safety". */
   voucherChecksBy: { timed: number; trigger: number; safety: number };
-  /** Masters checks made in watched mode, by what asked for them. */
-  mastersChecksBy: { poll: number; trigger: number; safety: number };
 }
 
 /** A scan asked for, waiting for its turn (watched mode). */
-interface Pending { vouchers: boolean; masters: boolean }
+interface Pending { vouchers: boolean }
 /** How soon a nudged scan that could not start (Tally busy, a scan in flight) is tried again. */
 const KICK_RETRY_MS = 1_500;
 
@@ -138,16 +136,14 @@ export class RealtimeSync {
     lastTickAt: null, lastChangeAt: null, vouchersApplied: 0,
     skipped: { busy: 0, tooMany: 0 }, voucherChecks: 0, voucherWaitTicks: 0, lastError: null,
     cursorSource: null, cursorNote: null,
-    watched: false, voucherChecksBy: { timed: 0, trigger: 0, safety: 0 }, mastersChecksBy: { poll: 0, trigger: 0, safety: 0 },
+    watched: false, voucherChecksBy: { timed: 0, trigger: 0, safety: 0 },
   };
   /* Watched mode (P2.1). `pending` is what nudges asked for; `retryNext` is what a failed scan wants again at the next tick (not at once, so a scan
      that keeps failing is never tried in a tight loop). */
   private watched = false;
-  private mastersCounterOk = true;
-  private pending: Pending = { vouchers: false, masters: false };
-  private retryNext: Pending = { vouchers: false, masters: false };
+  private pending: Pending = { vouchers: false };
+  private retryNext: Pending = { vouchers: false };
   private lastVoucherScanAt = 0;
-  private lastMastersScanAt = 0;
   private kickTimer: NodeJS.Timeout | null = null;
   /** The tick on which the next voucher check is due, and how many checks in a row found nothing. */
   private nextVoucherTick = 0;
@@ -177,11 +173,8 @@ export class RealtimeSync {
   /** The change watcher is (true) or is no longer (false) telling this loop when to look. Off: today's timed scans, untouched. */
   setWatched(on: boolean): void {
     this.watched = on;
-    if (!on) { this.pending = { vouchers: false, masters: false }; this.retryNext = { vouchers: false, masters: false }; this.clearKick(); }
+    if (!on) { this.pending = { vouchers: false }; this.retryNext = { vouchers: false }; this.clearKick(); }
   }
-
-  /** The watcher says whether Tally's reply carries a master counter. Without one, masters stay on the old cheap poll every tick. */
-  setMastersCounter(available: boolean): void { this.mastersCounterOk = available; }
 
   private clearKick(): void { if (this.kickTimer) clearTimeout(this.kickTimer); this.kickTimer = null; }
   private scheduleKick(ms: number): void {
@@ -245,13 +238,12 @@ export class RealtimeSync {
   /**
    * Something is likely to have changed (a push landed, a person pressed Sync, a counter moved).
    * Timed mode: check vouchers on the next tick and go back to the fast rate (`side` is ignored: masters are checked every tick anyway).
-   * Watched mode: one scan of that side now (default both), above its cursor.
+   * Watched mode: one voucher scan now, above its cursor (a "masters" nudge only brings the next tick, which polls masters, forward).
    */
   nudge(side: Side = "both"): void {
     if (this.watched) {
       if (!this.timer) return;                      // not running: there is no cursor to scan above
       if (side !== "masters") this.pending.vouchers = true;
-      if (side !== "vouchers") this.pending.masters = true;
       void this.tick();
       return;
     }
@@ -275,7 +267,7 @@ export class RealtimeSync {
     // makes that sync slower, and it will move the cursor past our changes anyway.
     if (isTallyBusy()) {
       this.status.skipped.busy++;
-      if (this.watched && (this.pending.vouchers || this.pending.masters)) this.scheduleKick(KICK_RETRY_MS);   // the scan waits for the flag, not for the 30 s tick
+      if (this.watched && this.pending.vouchers) this.scheduleKick(KICK_RETRY_MS);   // the scan waits for the flag, not for the 30 s tick
       return;
     }
 
@@ -284,31 +276,19 @@ export class RealtimeSync {
     this.status.lastTickAt = new Date().toISOString();
     /* Watched mode decides here what is due: what a nudge asked for, what a failed scan wants again, and a safety scan when 30 minutes have
        passed. Timed mode leaves all of this false and runs the schedule below, as it always did. */
-    let asked: Pending = { vouchers: false, masters: false };
+    let asked: Pending = { vouchers: false };
     let safetyVouchers = false;
-    let safetyMasters = false;
     if (this.watched) {
-      asked = { vouchers: this.pending.vouchers || this.retryNext.vouchers, masters: this.pending.masters || this.retryNext.masters };
-      this.pending = { vouchers: false, masters: false };
-      this.retryNext = { vouchers: false, masters: false };
-      const t = this.now();
-      safetyVouchers = !asked.vouchers && t - this.lastVoucherScanAt >= this.opts.safetyMs;
-      safetyMasters = !asked.masters && t - this.lastMastersScanAt >= this.opts.safetyMs;
+      asked = { vouchers: this.pending.vouchers || this.retryNext.vouchers };
+      this.pending = { vouchers: false };
+      this.retryNext = { vouchers: false };
+      safetyVouchers = !asked.vouchers && this.now() - this.lastVoucherScanAt >= this.opts.safetyMs;
     }
     try {
       const maxTicks = Math.ceil(this.opts.voucherMaxEveryMs / Math.max(1, this.opts.tickMs));
 
-      const mastersDue = this.watched
-        ? asked.masters || safetyMasters || !this.mastersCounterOk
-        : true;
-      const mastersCheckNow = this.ticks >= this.mastersRetryTick && mastersDue;
-      if (this.watched && asked.masters && !mastersCheckNow) this.retryNext.masters = true;   // still inside the 60 s wait after a failed refresh
-      const mastersMoved = mastersCheckNow
+      const mastersMoved = this.ticks >= this.mastersRetryTick
         && await this.detector.mastersChangedSince(this.tallyUrl, this.company, this.cursor);
-      if (this.watched && mastersCheckNow) {
-        this.lastMastersScanAt = this.now();
-        this.status.mastersChecksBy[asked.masters ? "trigger" : safetyMasters ? "safety" : "poll"]++;
-      }
       if (mastersMoved) {
         console.log("[realtime] masters changed — refreshing");
         // Read the new mark BEFORE the refresh: a ledger edited during a multi-second refresh then stays above the cursor and is seen next time.
@@ -319,7 +299,6 @@ export class RealtimeSync {
           this.mastersRetryTick = this.ticks + Math.ceil(60_000 / Math.max(1, this.opts.tickMs));
           this.status.lastError = `masters refresh failed: ${(result.errors ?? ["no data"]).join("; ")}`.slice(0, 300);
           console.warn(`[realtime] ${this.status.lastError} — will retry`);
-          if (this.watched) this.retryNext.masters = true;   // watched mode has no per-tick masters poll to come back to it
         } else {
           this.cursor = { ...this.cursor, masterId: fresh.masterId };
         }
@@ -372,11 +351,11 @@ export class RealtimeSync {
       this.status.lastError = (e as Error).message;
       console.warn(`[realtime] tick failed: ${this.status.lastError}`);
       // Watched mode: what was asked for and did not finish is wanted again, at the next tick (never in a tight loop).
-      if (this.watched) { this.retryNext.vouchers ||= asked.vouchers; this.retryNext.masters ||= asked.masters; }
+      if (this.watched) this.retryNext.vouchers ||= asked.vouchers;
     } finally {
       this.inFlight = false;
       // A nudge that arrived while this scan ran is waiting: run it soon, not at the next 30 s tick.
-      if (this.watched && (this.pending.vouchers || this.pending.masters)) this.scheduleKick(KICK_RETRY_MS);
+      if (this.watched && this.pending.vouchers) this.scheduleKick(KICK_RETRY_MS);
     }
   }
 }

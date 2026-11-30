@@ -41,11 +41,19 @@ const ARRAY_TAGS = new Set([
  *
  * Throws on a Tally-reported error or a parse failure; the caller settles.
  */
+/**
+ * Requests sent every few seconds by design (P2.1: the change watcher's counter read, about 28,800 a day). A SUCCESS of one of these writes no
+ * console line and no exception-log row; a failure (an error reply, an empty or odd reply) is logged like any other, so the evidence of a
+ * failure is never rotated out by routine successes (P8).
+ */
+const ROUTINE_READ_IDS: ReadonlySet<string> = new Set(["MkAlterId"]);
+
 function interpretResponse(
   xml: string, body: string, label: string, ms: number, totalBytes: number,
   timeoutMs: number, rawMode: boolean, via: "tally" | "mock",
 ): any {
-  console.log(`[${via}] ✓ ${label}: ${totalBytes} bytes in ${ms}ms`);
+  const routine = ROUTINE_READ_IDS.has(label);
+  if (!routine) console.log(`[${via}] ✓ ${label}: ${totalBytes} bytes in ${ms}ms`);
 
   /* Two ways Tally says no, and only one of them was ever read.
      <LINEERROR> is the familiar one. The other is the response HEADER's
@@ -94,7 +102,7 @@ function interpretResponse(
     };
     const isImport = /<TALLYREQUEST>\s*Import/i.test(xml);
     const bad = verdict.outcome !== "ok";
-    recordTallyCall({
+    if (!routine || bad || lineError) recordTallyCall({
       at: new Date().toISOString(),
       label,
       kind: isImport ? "Import" : (xml.match(/<TYPE>([^<]+)<\/TYPE>/i)?.[1] ?? "Collection"),
@@ -357,7 +365,7 @@ function tallyPostNow(tallyUrl: string, xml: string, timeoutMs: number, rawMode:
       }
     });
 
-    console.log(`[tally] → ${label} (${reqBody.length} bytes, timeout ${Math.round(timeoutMs / 1000)}s)`);
+    if (!ROUTINE_READ_IDS.has(label)) console.log(`[tally] → ${label} (${reqBody.length} bytes, timeout ${Math.round(timeoutMs / 1000)}s)`);
     req.write(reqBody);
     req.end();
   });

@@ -4,18 +4,23 @@
  *
  *   npx tsx server/scripts/test-change-watcher.ts
  *
- * What it proves (the task card's list, one section each):
- *   1  the pieces on their own: the on/off flag, the back-off schedule, the mirror loop's stretched timer
+ * What it proves, one section each:
+ *   1  the pieces on their own: the flag (OFF unless CHANGE_WATCHER=on), the back-off schedule
  *   2  the watcher alone: a baseline triggers nothing; a move triggers exactly one scan after the quiet time; moves inside the window still
  *      give one; the 15 s cap; a busy flag defers (and no read is sent while busy); a read error never triggers and backs off 3, 6, 12 ...
- *      60 s; a move made during an outage is still seen; masters, both, no master counter
+ *      60 s; a move made during an outage is still seen; a reply about another company is a failed read, not a move; health: healthy after
+ *      the first good read, falls back after 5 minutes of failed reads (one log line, visible in the status), re-arms when reads work again
  *   3  the real RealtimeSync + ChangeDetector + the counter read against the fake Tally: an edit gives one scan within 6 s; a burst gives one;
- *      a busy flag pauses reads; an outage gives no scan; a masters-only edit scans masters only; an idle hour gives no scan but the safety tick
- *   4  CHANGE_WATCHER=off: today's timed scans, request for request, against the same schedule the old code kept
- *   5  the ERP mirror loop: a nudge runs one pass now; a nudge while the queue loop is mid-round is not lost
- *   6  the counter request itself (also covered by test-tally-request-allowlist.ts)
+ *      a busy flag pauses reads; an outage gives no scan, then the fall back puts the timed scans back, then recovery re-arms; masters keep
+ *      their own per-tick poll; an idle hour gives no voucher scan but the safety tick; AltMstId is never asked for
+ *   4  the flag off (the default): today's timed scans, request for request, against the same schedule the old code kept; the ERP mirror
+ *      loop's timing identical (no 2 s retry, no gating)
+ *   5  the ERP mirror loop while the watcher is healthy: a nudge runs one pass now; a failed nudged pass is retried at the loop's own timer;
+ *      an Owner-accepted drop, a queued re-pull and the night check still run within the old 5-minute bound; the safety interval; not lost
+ *      while the queue loop is busy
+ *   6  the counter request itself: byte-identical to the proven one, no AltMstId, the probe is written but never called; quiet logging
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -25,7 +30,7 @@ import * as net from "node:net";
 // ── Purity: no Supabase, no real sockets ──────────────────────────────────────────
 process.env.MKCP_OFFLINE = "true";
 for (const k of Object.keys(process.env)) {
-  if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k)) delete process.env[k];
+  if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k) || k === "CHANGE_WATCHER") delete process.env[k];
 }
 const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
 const refuseSocket = (): never => { throw new Error(REAL_SOCKET_ERROR); };
@@ -85,38 +90,39 @@ async function main(): Promise<void> {
     import("../src/services/tallyMock.js"), import("../src/services/tallyLog.js"), import("../src/services/tallyBusy.js"),
     import("../src/services/primaryRunner.js"), import("../src/services/statusRoutine.js"),
   ]);
-  tallyLog.configureTallyLog(join(tmpdir(), "mkcp-test-change-watcher-log.jsonl"));
+  const LOG_PATH = join(tmpdir(), "mkcp-test-change-watcher-log.jsonl");
+  tallyLog.configureTallyLog(LOG_PATH);
   const { ChangeWatcher, changeWatcherOn, watcherBackoffMs, watcherOptions } = cw;
-  const OPTS = watcherOptions({});   // 3 s poll, 3 s quiet, 15 s cap, 60 s back-off ceiling
+  const OPTS = watcherOptions({});   // 3 s poll, 3 s quiet, 15 s cap, 60 s back-off ceiling, 5 minutes to fall back
 
   // ═══ 1. The pieces on their own ═════════════════════════════════════════════════
-  section("1. THE PIECES: THE FLAG, THE BACK-OFF, THE STRETCHED TIMER");
-  ok("CHANGE_WATCHER unset: on", changeWatcherOn({}));
-  ok("CHANGE_WATCHER=on: on", changeWatcherOn({ CHANGE_WATCHER: "on" }));
+  section("1. THE PIECES: THE FLAG (OFF BY DEFAULT) AND THE BACK-OFF");
+  ok("CHANGE_WATCHER unset: OFF (it ships dark until G5 is proved on the dummy)", !changeWatcherOn({}));
+  ok("CHANGE_WATCHER empty: off", !changeWatcherOn({ CHANGE_WATCHER: "" }));
   ok("CHANGE_WATCHER=off: off", !changeWatcherOn({ CHANGE_WATCHER: "off" }));
-  ok("CHANGE_WATCHER=OFF with spaces: off", !changeWatcherOn({ CHANGE_WATCHER: " OFF " }));
-  ok("anything else is on (a typo never turns the safety net off by surprise)", changeWatcherOn({ CHANGE_WATCHER: "0" }) && changeWatcherOn({ CHANGE_WATCHER: "" }));
+  ok("CHANGE_WATCHER=on: on", changeWatcherOn({ CHANGE_WATCHER: "on" }));
+  ok("CHANGE_WATCHER=ON with spaces: on", changeWatcherOn({ CHANGE_WATCHER: " ON " }));
+  ok("anything else is off (1, true, yes: it must be set to on, on purpose)", ["1", "true", "yes", "enabled"].every((v) => !changeWatcherOn({ CHANGE_WATCHER: v })));
+  ok("the real environment of this run has it unset, so off", !changeWatcherOn());
   ok("back-off is 3, 6, 12, 24, 48, 60, 60 s", [1, 2, 3, 4, 5, 6, 7].map((n) => watcherBackoffMs(n, 3000, 60_000)).join() === "3000,6000,12000,24000,48000,60000,60000");
   ok("no failures: the normal 3 s gap", watcherBackoffMs(0, 3000, 60_000) === 3000);
-  ok("the options default to 3 s poll, 3 s quiet, 15 s cap", OPTS.pollMs === 3000 && OPTS.debounceMs === 3000 && OPTS.capMs === 15_000);
-  ok("the ERP mirror loop's timer stretches to 30 minutes with the watcher on", pr.mirrorTimerMs(300_000, true) === 1_800_000);
-  ok("with the watcher off it keeps its own 5 minutes", pr.mirrorTimerMs(300_000, false) === 300_000);
-  ok("a configured tick longer than the safety interval is kept", pr.mirrorTimerMs(3_600_000, true) === 3_600_000);
+  ok("the options default to 3 s poll, 3 s quiet, 15 s cap, 5 minutes to fall back", OPTS.pollMs === 3000 && OPTS.debounceMs === 3000 && OPTS.capMs === 15_000 && OPTS.fallbackMs === 300_000);
 
   // ═══ 2. The watcher alone, with a scripted reader ═══════════════════════════════
-  section("2. THE WATCHER ALONE (scripted counters, fake clock)");
-  interface Rig { clock: Clock; w: InstanceType<typeof ChangeWatcher>; s: { v: number; m: number | null; fail: boolean; noVoucher: boolean; busy: boolean; active: boolean }; nudges: string[]; kicks: number; reads: number; mastersFlag: boolean[] }
+  section("2. THE WATCHER ALONE (scripted counter, fake clock)");
+  interface Rig { clock: Clock; w: InstanceType<typeof ChangeWatcher>; s: { v: number; name: string; fail: boolean; noVoucher: boolean; busy: boolean; active: boolean }; nudges: string[]; kicks: number; reads: number; health: boolean[]; logs: string[] }
   const rig = (): Rig => {
     const clock = new Clock();
-    const r = { clock, s: { v: 100, m: 50 as number | null, fail: false, noVoucher: false, busy: false, active: true }, nudges: [] as string[], kicks: 0, reads: 0, mastersFlag: [] as boolean[] } as Rig;
+    const r = { clock, s: { v: 100, name: "ZZ TEST CO", fail: false, noVoucher: false, busy: false, active: true }, nudges: [] as string[], kicks: 0, reads: 0, health: [] as boolean[], logs: [] as string[] } as Rig;
     r.w = new ChangeWatcher({
-      read: async () => { r.reads++; if (r.s.fail) throw new Error("connect ECONNREFUSED"); return { vouchers: r.s.noVoucher ? null : r.s.v, masters: r.s.m }; },
+      read: async () => { r.reads++; if (r.s.fail) throw new Error("connect ECONNREFUSED"); return { vouchers: r.s.noVoucher ? null : r.s.v, name: r.s.name }; },
+      expectName: () => "ZZ TEST CO",
       nudge: (side) => { r.nudges.push(side); },
       kickMirror: () => { r.kicks++; },
       busy: () => r.s.busy,
       active: () => r.s.active,
-      onMastersCounter: (ok2) => { r.mastersFlag.push(ok2); },
-      log: () => {}, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+      onHealth: (h) => { r.health.push(h); },
+      log: (l) => { r.logs.push(l); }, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     }, OPTS);
     return r;
   };
@@ -125,29 +131,28 @@ async function main(): Promise<void> {
     const r = rig(); r.w.start();
     await r.clock.advance(60_000);
     ok("a quiet minute: about 20 reads, no scan asked for, the first read is only the baseline", r.reads >= 19 && r.reads <= 21 && r.nudges.length === 0 && r.kicks === 0, `reads ${r.reads}`);
+    ok("health: not healthy before the first good read, healthy after it, announced once", r.health.join() === "true" && r.w.status.healthy);
   }
   {
     const r = rig(); r.w.start();
     await r.clock.advance(10_000);
-    const t0 = r.clock.t;
     r.s.v++;
     await r.clock.advance(2_900);
-    ok("a voucher counter move: nothing yet inside the quiet time", r.nudges.length === 0);
+    ok("a counter move: nothing yet inside the quiet time", r.nudges.length === 0);
     await r.clock.advance(7_000);
     ok("then exactly one scan of the vouchers, and the ERP mirror kicked once", r.nudges.join() === "vouchers" && r.kicks === 1, r.nudges.join());
-    ok("the status shows the trigger", r.w.status.triggers.vouchers === 1 && r.w.status.pending === null);
+    ok("the status shows the trigger", r.w.status.triggers === 1 && r.w.status.pending === null);
     await r.clock.advance(60_000);
     ok("and nothing more while it stays quiet", r.nudges.length === 1 && r.kicks === 1);
-    void t0;
   }
   {
-    // moves at +0, +3, +6 s (each poll sees one): the quiet time restarts each time, so ONE scan 3 s after the last
+    // moves 3 s apart: each is seen at a poll, the quiet time restarts each time, so ONE scan 3 s after the last
     const r = rig(); r.w.start();
     await r.clock.advance(10_000);
     r.s.v++; await r.clock.advance(3000);
     r.s.v++; await r.clock.advance(3000);
     r.s.v++; await r.clock.advance(2500);
-    ok("repeated moves inside the window: still no scan while edits keep coming", r.nudges.length === 0, r.nudges.join());
+    ok("repeated moves inside the window: no scan while edits keep coming", r.nudges.length === 0, r.nudges.join());
     await r.clock.advance(10_000);
     ok("then exactly one scan, not three", r.nudges.length === 1 && r.kicks === 1, `${r.nudges.length}`);
   }
@@ -195,16 +200,35 @@ async function main(): Promise<void> {
     await r.clock.advance(10_000);
     r.s.fail = true;
     r.clock.delays.length = 0;
-    await r.clock.advance(300_000);
+    await r.clock.advance(250_000);                  // under the 5 minutes: still healthy, no fall back
     const gaps = r.clock.delays.filter((d) => d > 0);
     ok("read errors never trigger a scan", r.nudges.length === 0 && r.kicks === 0);
     ok("the waits between failed reads are 3, 6, 12, 24, 48 s then 60 s", gaps.slice(0, 7).join() === "3000,6000,12000,24000,48000,60000,60000", gaps.slice(0, 7).join());
     ok("the failure is on the status", r.w.status.fails >= 6 && /ECONNREFUSED/.test(r.w.status.lastError ?? ""));
+    ok("under 5 minutes of failures it is still healthy (no fall back yet)", r.w.status.healthy && r.health.join() === "true");
     // and a move made during the outage is still seen when it ends
     r.s.v += 2; r.s.fail = false;
     await r.clock.advance(70_000);
     ok("the outage ends: the move made during it is seen, one scan", r.nudges.join() === "vouchers", r.nudges.join());
-    ok("the failure count is cleared", r.w.status.fails === 0 && r.w.status.lastError === null);
+    ok("the failure count is cleared", r.w.status.fails === 0 && r.w.status.lastError === null && r.w.status.fallbacks === 0);
+  }
+  {
+    // the fall back after 5 minutes of failures, and the re-arm
+    const r = rig(); r.w.start();
+    await r.clock.advance(10_000);
+    r.s.fail = true;
+    await r.clock.advance(4 * 60_000);
+    ok("4 minutes of failed reads: still healthy", r.w.status.healthy && r.w.status.fallbacks === 0);
+    await r.clock.advance(2 * 60_000);
+    ok("past 5 minutes: it falls back, once (the mirrors are told it is not healthy)", !r.w.status.healthy && r.w.status.fallbacks === 1 && r.health.join() === "true,false", r.health.join());
+    ok("one log line says so, and the status says when", r.logs.filter((l) => /falling back/.test(l)).length === 1 && !!r.w.status.fellBackAt);
+    await r.clock.advance(10 * 60_000);
+    ok("it keeps trying, but falls back only once and asks for nothing", r.w.status.fallbacks === 1 && r.health.join() === "true,false" && r.nudges.length === 0);
+    r.s.fail = false;
+    await r.clock.advance(70_000);
+    ok("reads work again: it is healthy again, announced (re-armed)", r.w.status.healthy && r.health.join() === "true,false,true", r.health.join());
+    r.w.stop();
+    ok("stop(): the mirrors are handed back to their own timers", !r.w.status.healthy && r.health.join() === "true,false,true,false", r.health.join());
   }
   {
     const r = rig(); r.w.start();
@@ -214,20 +238,18 @@ async function main(): Promise<void> {
     ok("a reply with no voucher counter is an error, never a 'no change'", r.nudges.length === 0 && r.w.status.fails > 0 && /no voucher counter/.test(r.w.status.lastError ?? ""));
   }
   {
+    // a company switch in Tally: the reply names another company, whose counter is a different number
     const r = rig(); r.w.start();
     await r.clock.advance(10_000);
-    r.s.m = 51; await r.clock.advance(8_000);
-    ok("a master counter move asks for masters only", r.nudges.join() === "masters", r.nudges.join());
-    r.s.m = 52; r.s.v++; await r.clock.advance(8_000);
-    ok("both moving together ask for both, in one nudge", r.nudges.join() === "masters,both", r.nudges.join());
-    ok("each scan kicked the ERP mirror once", r.kicks === 2);
-  }
-  {
-    const r = rig(); r.s.m = null; r.w.start();
-    await r.clock.advance(10_000);
-    r.s.v++; await r.clock.advance(8_000);
-    ok("no master counter in Tally's reply: the voucher side still works", r.nudges.join() === "vouchers");
-    ok("and the old mirror is told to keep its own cheap masters poll", r.mastersFlag.includes(false) && r.w.status.mastersCounter === false);
+    r.s.name = "ZZ OTHER CO"; r.s.v = 5;
+    await r.clock.advance(30_000);
+    ok("a reply about another company is a failed read, never a move", r.nudges.length === 0 && r.w.status.fails > 0 && /another company/.test(r.w.status.lastError ?? ""), r.w.status.lastError ?? "");
+    r.s.name = "zz test co "; r.s.v = 100;               // back to ours (case and stray spaces do not matter), unchanged
+    await r.clock.advance(70_000);
+    ok("back on our company with the same counter: no scan", r.nudges.length === 0 && r.w.status.fails === 0);
+    r.s.name = ""; r.s.v = 101;
+    await r.clock.advance(12_000);
+    ok("a reply that carries no name cannot be checked and is read as before", r.nudges.join() === "vouchers");
   }
   {
     const r = rig(); r.s.active = false; r.w.start();
@@ -248,7 +270,7 @@ async function main(): Promise<void> {
 
   // ═══ 3. Real RealtimeSync + ChangeDetector + counter read, against a fake Tally ═══
   section("3. THE REAL OLD MIRROR LOOP, DRIVEN BY THE WATCHER, AGAINST A FAKE TALLY");
-  interface Req { at: number; id: string; type?: string; since?: number }
+  interface Req { at: number; id: string; type?: string; since?: number; xml: string }
   const mkTally = (clock: Clock) => {
     const st = { seq: 100, vch: 100, mst: 90, vouchers: [{ alter: 100, no: "ZZ-1" }], ledgers: [{ alter: 90 }], failCounters: false, log: [] as Req[] };
     const COMPANY = "ZZ TEST CO";
@@ -258,11 +280,12 @@ async function main(): Promise<void> {
       const id = /<ID>([^<]*)<\/ID>/.exec(xml)?.[1] ?? "";
       const type = /<COLLECTION\b[^>]*>\s*<TYPE>([^<]*)<\/TYPE>/.exec(xml)?.[1];
       const since = /\$AlterID &gt; (\d+)/.exec(xml)?.[1];
-      st.log.push({ at: clock.t, id, type, since: since === undefined ? undefined : Number(since) });
+      st.log.push({ at: clock.t, id, type, since: since === undefined ? undefined : Number(since), xml });
       if (id === "List of Companies") return `${head}<COMPANY NAME="${COMPANY}"><STARTINGFROM>20260401</STARTINGFROM></COMPANY>${tail}`;
       if (id === "MkAlterId") {
         if (st.failCounters) throw new Error("connect ECONNREFUSED 127.0.0.1:9000");
-        return `${head}<COMPANY NAME="${COMPANY}"><NAME TYPE="String">${COMPANY}</NAME><ALTVCHID TYPE="Number">${st.vch}</ALTVCHID><ALTMSTID TYPE="Number">${st.mst}</ALTMSTID></COMPANY>${tail}`;
+        // like the real thing: only what was asked for comes back (the proven request names Name and AltVchId, not AltMstId)
+        return `${head}<COMPANY NAME="${COMPANY}"><NAME TYPE="String">${COMPANY}</NAME><ALTVCHID TYPE="Number">${st.vch}</ALTVCHID>${/AltMstId/i.test(xml) ? `<ALTMSTID>${st.mst}</ALTMSTID>` : ""}</COMPANY>${tail}`;
       }
       if (id === "MkChanged") {
         const above = Number(since ?? 0);
@@ -277,10 +300,9 @@ async function main(): Promise<void> {
       editVoucher() { st.seq++; st.vch = st.seq; st.vouchers.push({ alter: st.seq, no: `ZZ-${st.seq}` }); },
       editMaster() { st.seq++; st.mst = st.seq; st.ledgers.push({ alter: st.seq }); },
       voucherScans: () => st.log.filter((r) => r.id === "MkChanged" && r.type === "Voucher" && (r.since ?? 0) > 0),
-      /* A voucher scan (ChangeDetector.whatChanged) asks for vouchers, ledgers and items together; a masters-only check asks for ledgers and items. So the
-         masters-only checks are the ledger reads that did not come with a voucher read. */
-      ledgerReads: () => st.log.filter((r) => r.id === "MkChanged" && r.type === "Ledger" && (r.since ?? 0) > 0),
-      mastersScans: () => st.log.filter((r) => r.id === "MkChanged" && r.type === "Ledger" && (r.since ?? 0) > 0).length - st.log.filter((r) => r.id === "MkChanged" && r.type === "Voucher" && (r.since ?? 0) > 0).length,
+      /* A voucher scan (ChangeDetector.whatChanged) asks for vouchers, ledgers and items together; the masters poll asks for ledgers and items. So the
+         masters-only polls are the ledger reads that did not come with a voucher read. */
+      mastersPolls: () => st.log.filter((r) => r.id === "MkChanged" && r.type === "Ledger" && (r.since ?? 0) > 0).length - st.log.filter((r) => r.id === "MkChanged" && r.type === "Voucher" && (r.since ?? 0) > 0).length,
       counterReads: () => st.log.filter((r) => r.id === "MkAlterId"),
     };
   };
@@ -302,23 +324,29 @@ async function main(): Promise<void> {
     const { orch, calls } = fakeOrch();
     const rt = new rtMod.RealtimeSync("http://fake.invalid:9000", orch, null, { tickMs: 30_000, now: clock.now });
     await rt.start();
-    rt.setWatched(true);
     let kicks = 0;
     const w = new ChangeWatcher({
       read: () => statusRoutine.readCounters("http://fake.invalid:9000", "ZZ TEST CO"),
+      expectName: () => "ZZ TEST CO",
       nudge: (s) => rt.nudge(s), kickMirror: () => { kicks++; },
-      busy: () => busy.isTallyBusy() || rt.isBusy(), onMastersCounter: (o) => rt.setMastersCounter(o),
+      busy: () => busy.isTallyBusy() || rt.isBusy(), onHealth: (h) => rt.setWatched(h),
       log: () => {}, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     }, OPTS);
     const interval = async (n: number) => { for (let i = 0; i < n; i++) await (rt as any).tick(); };   // the 30 s timer, by hand
 
-    await interval(1);                                  // the start-up catch-up: one scan of each side, because nothing has been scanned yet
     loud();
-    ok("start-up: one catch-up scan of each side (edits made while the agent was down are above the cursor)", tally.voucherScans().length === 1 && rt.getStatus().voucherChecksBy.safety === 1, `${tally.voucherScans().length}`);
+    ok("before the watcher has read anything the old mirror is NOT watched (timed scans as before)", !rt.getStatus().watched);
     quiet();
     w.start();
     await clock.advance(10_000);
-    const base = { v: tally.voucherScans().length, m: tally.mastersScans(), c: tally.counterReads().length };
+    loud();
+    ok("after the first good counter read it is watched", rt.getStatus().watched && w.status.healthy);
+    quiet();
+    await interval(1);                                  // the start-up catch-up: one voucher scan, because nothing has been scanned yet
+    loud();
+    ok("start-up: one catch-up voucher scan (edits made while the agent was down are above the cursor)", tally.voucherScans().length === 1 && rt.getStatus().voucherChecksBy.safety === 1, `${tally.voucherScans().length}`);
+    quiet();
+    const base = { v: tally.voucherScans().length, c: tally.counterReads().length };
 
     // an edit
     const editAt = clock.t;
@@ -329,7 +357,6 @@ async function main(): Promise<void> {
     ok("an edit gives exactly one voucher scan", scans.length === 1 && calls.vouchers === 1 && kicks === 1, `scans ${scans.length}, orchestrator ${calls.vouchers}, kicks ${kicks}`);
     ok("within 6 s of the edit", scans.length === 1 && scans[0].at - editAt <= 6_000, scans[0] ? `${scans[0].at - editAt} ms` : "no scan");
     ok("the scan read above the cursor and found the edited voucher", scans.length === 1 && (scans[0].since ?? 0) === 100 && rt.getStatus().cursor?.transactionId === tally.st.vch, `cursor ${rt.getStatus().cursor?.transactionId}`);
-    ok("no masters-only scan for a voucher-only edit", tally.mastersScans() === base.m);
     quiet();
 
     // a burst: three edits two seconds apart, one scan
@@ -356,7 +383,7 @@ async function main(): Promise<void> {
     ok("it ends: the edit made meanwhile is seen and scanned once", tally.voucherScans().length - b1 === 1, `${tally.voucherScans().length - b1}`);
     quiet();
 
-    // an outage
+    // an outage that outlasts the fall back
     const b2 = tally.voucherScans().length;
     tally.st.failCounters = true;
     tally.editVoucher();
@@ -365,20 +392,30 @@ async function main(): Promise<void> {
     ok("Tally not answering the counter read: no scan, however long", tally.voucherScans().length === b2 && w.status.fails > 0);
     const gapsMs = tally.counterReads().filter((r) => r.at > clock.t - 119_000).map((r, i, a) => (i ? r.at - a[i - 1].at : 0)).filter(Boolean);
     ok("and the reads back off (gaps grow to 60 s)", gapsMs.length >= 4 && gapsMs[gapsMs.length - 1] >= 48_000 && gapsMs[0] <= 12_000, gapsMs.join());
+    ok("two minutes in: still watched", rt.getStatus().watched);
+    quiet();
+    await clock.advance(4 * 60_000);
+    loud();
+    ok("past 5 minutes of failed reads: the old mirror is handed back to its timed scans (and says so)", !rt.getStatus().watched && !w.status.healthy && w.status.fallbacks === 1);
+    quiet();
+    const timedBefore = rt.getStatus().voucherChecksBy.timed;
+    await interval(4);
+    loud();
+    ok("and with the fall back its timed scans work again, finding the edit the counter read could not tell it about", rt.getStatus().voucherChecksBy.timed > timedBefore && rt.getStatus().cursor?.transactionId === tally.st.vch, `timed ${rt.getStatus().voucherChecksBy.timed}`);
     quiet();
     tally.st.failCounters = false;
     await clock.advance(70_000);
     loud();
-    ok("Tally answers again: the edit made during the outage is scanned, once", tally.voucherScans().length - b2 === 1, `${tally.voucherScans().length - b2}`);
+    ok("Tally answers again: watched again", rt.getStatus().watched && w.status.healthy);
     quiet();
 
-    // masters only
-    const v3 = tally.voucherScans().length, m3 = tally.mastersScans(), mc = calls.masters;
+    // masters: still their own per-tick poll, no master counter involved
+    const v3 = tally.voucherScans().length, m3 = tally.mastersPolls(), mc = calls.masters;
     tally.editMaster();
-    await clock.advance(12_000);
+    await interval(1);
     loud();
-    ok("a masters-only edit: one masters scan and no voucher scan", tally.mastersScans() - m3 === 1 && calls.masters - mc === 1 && tally.voucherScans().length === v3,
-      `masters ${tally.mastersScans() - m3}, refreshes ${calls.masters - mc}, vouchers ${tally.voucherScans().length - v3}`);
+    ok("a masters edit is found by the old per-tick masters poll (one refresh), with no voucher scan", tally.mastersPolls() - m3 === 1 && calls.masters - mc === 1 && tally.voucherScans().length === v3,
+      `polls ${tally.mastersPolls() - m3}, refreshes ${calls.masters - mc}, vouchers ${tally.voucherScans().length - v3}`);
     quiet();
 
     // a person's Sync now
@@ -389,8 +426,8 @@ async function main(): Promise<void> {
     ok("a nudge (a push or a person's Sync now) runs one scan at once, without waiting for the 30 s tick", tally.voucherScans().length - v4 === 1);
     quiet();
 
-    // an idle hour (less one minute): the counter is read every 3 s, and only the 30-minute safety tick scans
-    const v5 = tally.voucherScans().length, c5 = tally.counterReads().length, trig0 = rt.getStatus().voucherChecksBy.trigger, saf0 = rt.getStatus().voucherChecksBy.safety;
+    // an idle hour (less one minute): the counter is read every 3 s, and only the 30-minute safety tick scans vouchers
+    const v5 = tally.voucherScans().length, c5 = tally.counterReads().length, trig0 = rt.getStatus().voucherChecksBy.trigger, saf0 = rt.getStatus().voucherChecksBy.safety, m5 = tally.mastersPolls(), timed5 = rt.getStatus().voucherChecksBy.timed;
     for (let i = 0; i < 59; i++) {
       for (let j = 0; j < 10; j++) await clock.advance(3_000);
       await interval(1);                               // a 30 s tick, by hand
@@ -401,16 +438,18 @@ async function main(): Promise<void> {
     const idleScans = tally.voucherScans().length - v5;
     const sinceCatchUp = rt.getStatus().voucherChecksBy.safety - saf0;
     ok("an idle 59 minutes: about 1180 counter reads", tally.counterReads().length - c5 >= 1170 && tally.counterReads().length - c5 <= 1190, `${tally.counterReads().length - c5}`);
-    ok("and no scan but the 30-minute safety tick (one in 59 minutes)", idleScans === 1 && sinceCatchUp === 1 && rt.getStatus().voucherChecksBy.trigger === trig0, `scans ${idleScans}, safety ${sinceCatchUp}`);
-    ok("it counts none of them as timed", rt.getStatus().voucherChecksBy.timed === 0);
+    ok("and no voucher scan but the 30-minute safety tick (one in 59 minutes)", idleScans === 1 && sinceCatchUp === 1 && rt.getStatus().voucherChecksBy.trigger === trig0, `scans ${idleScans}, safety ${sinceCatchUp}`);
+    ok("masters kept their own poll, once per tick (118)", tally.mastersPolls() - m5 === 118, `${tally.mastersPolls() - m5}`);
+    ok("and none of them is a blind timed scan", rt.getStatus().voucherChecksBy.timed === timed5);
+    ok("AltMstId was never asked for, in any request of this whole section", tally.st.log.every((r) => !/AltMstId/i.test(r.xml)) && tally.st.log.every((r) => r.id !== "MkAltMstProbe"));
     quiet();
 
     w.stop(); rt.stop(); tallyMock.uninstallMock();
   }
 
-  // ═══ 4. CHANGE_WATCHER=off: today's timed scans, exactly ════════════════════════
+  // ═══ 4. The flag off (the default): today's timed scans, exactly ═════════════════
   loud();
-  section("4. CHANGE_WATCHER=off: TODAY'S TIMED SCANS, REQUEST FOR REQUEST");
+  section("4. THE FLAG OFF (THE DEFAULT): TODAY'S TIMED SCANS, REQUEST FOR REQUEST");
   quiet();
   {
     const clock = new Clock();
@@ -425,7 +464,7 @@ async function main(): Promise<void> {
     for (let t = 1; t <= TICKS; t++) if (t >= next) { expected++; idle++; next = t + rtMod.nextVoucherStep(2, 10, idle); }
     loud();
     ok(`timed mode: the voucher scans over ${TICKS} ticks equal the old schedule (${expected})`, tally.voucherScans().length === expected, `${tally.voucherScans().length} vs ${expected}`);
-    ok("timed mode: masters are polled on every tick", tally.mastersScans() === TICKS, `${tally.mastersScans()}`);
+    ok("timed mode: masters are polled on every tick", tally.mastersPolls() === TICKS, `${tally.mastersPolls()}`);
     ok("timed mode: no counter is read (the watcher is not running)", tally.counterReads().length === 0);
     ok("timed mode: every scan is counted as timed", rt.getStatus().voucherChecksBy.timed === expected && rt.getStatus().voucherChecksBy.trigger === 0 && !rt.getStatus().watched);
     const before = tally.voucherScans().length;
@@ -435,12 +474,10 @@ async function main(): Promise<void> {
     loud();
     ok("timed mode: nudge() brings the next check forward, as before", tally.voucherScans().length - before === 1);
     quiet();
-    // an edit is found by the timed scan, no watcher needed
     tally.editVoucher();
-    const found0 = rt.getStatus().vouchersApplied;
     for (let i = 0; i < 4; i++) await (rt as any).tick();
     loud();
-    ok("timed mode: an edit is still found by the timed scan", tally.voucherScans().some((r) => (r.since ?? 0) === 100) && rt.getStatus().cursor?.transactionId === tally.st.vch && rt.getStatus().voucherChecks > 0 && found0 === 0);
+    ok("timed mode: an edit is still found by the timed scan", rt.getStatus().cursor?.transactionId === tally.st.vch);
     quiet();
     rt.stop(); tallyMock.uninstallMock();
   }
@@ -459,72 +496,168 @@ async function main(): Promise<void> {
     rt.setWatched(false);
     for (let i = 0; i < 6; i++) await (rt as any).tick();
     loud();
-    ok("watched and idle: six ticks, no scan; unwatched again: the timed scans are back", quietWatched === 0 && tally.voucherScans().length - n0 > 0, `${quietWatched} then ${tally.voucherScans().length - n0}`);
+    ok("watched and idle: six ticks, no voucher scan; unwatched again: the timed scans are back", quietWatched === 0 && tally.voucherScans().length - n0 > 0, `${quietWatched} then ${tally.voucherScans().length - n0}`);
     quiet();
     rt.stop(); tallyMock.uninstallMock();
   }
   loud();
   const indexSrc = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
   const startFn = /function startChangeWatcher\(\)[\s\S]*?\n\}/.exec(indexSrc)?.[0] ?? "";
-  ok("index.ts: the watcher starts only after the CHANGE_WATCHER check, and off never calls setWatched", /if \(!changeWatcherOn\(\)\)[^\n]*return;/.test(startFn) && startFn.indexOf("changeWatcherOn()") < startFn.indexOf("new ChangeWatcher") && startFn.indexOf("changeWatcherOn()") < startFn.indexOf("setWatched(true)"));
+  ok("index.ts: the watcher is built only after the CHANGE_WATCHER check, and nothing is told 'watched' before the watcher says it is healthy", /if \(!changeWatcherOn\(\)\)[^\n]*return;/.test(startFn) && startFn.indexOf("changeWatcherOn()") < startFn.indexOf("new ChangeWatcher") && !/setWatched\(true\)/.test(indexSrc));
+  ok("index.ts: shutdown and /api/realtime/stop stop the watcher", /process\.on\("exit"[^\n]*watcher\?\.stop\(\)/.test(indexSrc) && /\/api\/realtime\/stop[\s\S]{0,120}stopChangeWatcher\(\)/.test(indexSrc));
   const prSrc = readFileSync(join(here, "..", "src", "services", "primaryRunner.ts"), "utf8");
-  ok("primaryRunner.ts: the mirror timer is stretched through mirrorTimerMs with the same flag", /tickMs: mirrorTimerMs\(k\.mirrorTickMs, changeWatcherOn\(env\)\)/.test(prSrc));
+  ok("primaryRunner.ts: the mirror loop is never told the watcher is on by the flag, only by the watcher's health", !/changeWatcherOn/.test(prSrc) && /setMirrorWatched/.test(prSrc));
+  quiet();
 
   // ═══ 5. The ERP mirror loop ═════════════════════════════════════════════════════
-  section("5. THE ERP MIRROR LOOP: A NUDGE RUNS ONE PASS NOW");
+  loud();
+  section("5. THE ERP MIRROR LOOP: NUDGES, RETRIES, AND THE WORK THAT MUST NOT WAIT");
   {
-    const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-    const calls: string[] = [];
-    let queueBusy = false;
-    const NIGHT = Date.parse("2026-11-06T20:00:00Z");
-    const store = { acceptedRuns: async () => [], lastFullRun: async () => ({ finished_at: new Date(NIGHT - 3600_000).toISOString() }) } as never;
-    const plan = { hasMark: async () => true, fullDue: async () => false, lastCheckAt: async () => new Date(NIGHT - 3600_000), queuedRepulls: async () => 0 } as never;
-    const runners = {
-      mirror: async (_s: unknown, _t: unknown, kind: string) => { calls.push(kind); return { state: "swapped", error: null }; },
-      check: async () => ({ state: "ok", error: null }), repull: async () => null, accepted: async () => [],
-    } as never;
-    const loop = new pr.PrimaryMirrorLoop({ store, tally: {} as never, plan, tickMs: 1_800_000, log: () => {}, runners, now: () => NIGHT, queueBusy: () => queueBusy });
-    loop.nudge();
-    await sleep(50);
-    ok("a nudge before start is ignored", calls.length === 0);
-    loop.start();
-    await sleep(50);
-    ok("started: the first pass still waits its half minute (the queue loop's lease comes first)", calls.length === 0);
-    loop.nudge();
-    await sleep(100);
-    ok("a nudge runs one pass now: an incremental", calls.join() === "incremental", calls.join());
-    loop.nudge(); loop.nudge();
-    await sleep(100);
-    ok("two nudges in a row run at most two passes, never overlapping", calls.length >= 2 && calls.length <= 3, calls.join());
-    const n = calls.length;
-    queueBusy = true;
-    loop.nudge();
-    await sleep(100);
-    ok("a nudge while the queue loop is mid-round does nothing yet", calls.length === n);
-    queueBusy = false;
-    await sleep(pr.NUDGE_RETRY_MS + 400);
-    ok("it is not lost: the pass runs as soon as the queue loop is free", calls.length === n + 1, `${calls.length - n}`);
-    loop.stop();
-    loop.nudge();
-    await sleep(50);
-    ok("a stopped loop ignores a nudge", calls.length === n + 1);
+    const TICK = 300_000;                               // the loop's own 5-minute timer
+    interface LoopRig { clock: Clock; loop: InstanceType<typeof pr.PrimaryMirrorLoop>; calls: string[]; s: { queueBusy: boolean; accepted: number; repulls: number; mirrorResult: string[]; hold?: Promise<void> } }
+    const mkLoop = (): LoopRig => {
+      const clock = new Clock();
+      const calls: string[] = [];
+      const s: LoopRig["s"] = { queueBusy: false, accepted: 0, repulls: 0, mirrorResult: [] };
+      const store = {
+        acceptedRuns: async () => Array.from({ length: s.accepted }, (_, i) => ({ acceptance: `a${i}`, run_id: `r${i}` })),
+        lastFullRun: async () => ({ finished_at: new Date(clock.t - 3600_000).toISOString() }),
+      } as never;
+      const plan = { hasMark: async () => true, fullDue: async () => false, lastCheckAt: async () => new Date(clock.t - 3600_000), queuedRepulls: async () => s.repulls } as never;
+      const runners = {
+        mirror: async (_s: unknown, _t: unknown, kind: string) => { calls.push(kind); if (s.hold) await s.hold; return { state: s.mirrorResult.shift() ?? "swapped", error: null }; },
+        check: async () => { calls.push("check"); return { state: "ok", error: null }; },
+        repull: async () => { if (s.repulls <= 0) return null; s.repulls--; calls.push("repull"); return { state: "swapped", error: null }; },
+        accepted: async () => { calls.push("accepted"); s.accepted = 0; return [{ state: "swapped" }]; },
+      } as never;
+      const loop = new pr.PrimaryMirrorLoop({
+        store, tally: {} as never, plan, tickMs: TICK, log: () => {}, runners, now: clock.now, queueBusy: () => s.queueBusy,
+        setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+      });
+      return { clock, loop, calls, s };
+    };
+    const last = (r: LoopRig) => r.clock.delays[r.clock.delays.length - 1];
+
+    { // the flag off: nothing about the watcher touches the loop's timing
+      const r = mkLoop();
+      r.loop.start();
+      ok("unwatched: the first pass waits half a minute, as before", last(r) === 30_000);
+      await r.clock.advance(30_000);
+      ok("unwatched: after a pass the next one is the loop's own 5 minutes", last(r) === TICK && r.calls.join() === "incremental", `${last(r)} ${r.calls.join()}`);
+      await r.clock.advance(TICK);
+      await r.clock.advance(TICK);
+      ok("unwatched: an incremental on every pass, no gating", r.calls.join() === "incremental,incremental,incremental", r.calls.join());
+      r.s.queueBusy = true;
+      await r.clock.advance(TICK);
+      ok("unwatched: a pass the queue loop made wait comes back at the old 5 minutes, NOT 2 s", last(r) === TICK, `${last(r)}`);
+      r.loop.stop();
+    }
+    { // watched
+      const r = mkLoop();
+      r.loop.setWatched(true);
+      r.loop.nudge();
+      await r.clock.advance(0);
+      ok("a nudge before start is ignored", r.calls.length === 0);
+      r.loop.start();
+      await r.clock.advance(30_000);
+      ok("watched: the first pass still runs an incremental (nothing yet known)", r.calls.join() === "incremental");
+      await r.clock.advance(TICK);
+      await r.clock.advance(TICK);
+      ok("watched, nothing moved: the 5-minute passes run no incremental", r.calls.join() === "incremental", r.calls.join());
+      ok("and the loop's own timer is still the old 5 minutes", last(r) === TICK);
+      r.loop.nudge();
+      await r.clock.advance(0);
+      ok("a nudge runs one incremental now", r.calls.join() === "incremental,incremental", r.calls.join());
+
+      // an Owner-accepted drop and a queued re-pull are not held back by the watcher
+      r.s.accepted = 1; r.s.repulls = 2;
+      const t0 = r.clock.t, nCalls = r.calls.length;
+      await r.clock.advance(TICK);
+      const got = r.calls.slice(nCalls);
+      ok("an Owner-accepted drop is applied within the old 5-minute bound", got[0] === "accepted" && r.clock.t - t0 <= TICK, got.join());
+      ok("queued re-pulls run on the same pass", got.filter((c) => c === "repull").length === 2, got.join());
+      ok("and no incremental is run for them (nothing moved)", !got.includes("incremental"), got.join());
+
+      // a failed nudged pass is retried at the loop's own timer, not after 30 minutes and not at once
+      r.s.mirrorResult = ["failed"];
+      const n2 = r.calls.length;
+      r.loop.nudge();
+      await r.clock.advance(0);
+      ok("a nudged pass that fails: tried once", r.calls.length - n2 === 1 && r.calls[r.calls.length - 1] === "incremental");
+      ok("it is retried at the loop's own 5-minute timer (not 30 minutes, not 2 s)", last(r) === TICK, `${last(r)}`);
+      await r.clock.advance(TICK);
+      ok("the retry runs although the safety interval has not passed (the nudge was never served)", r.calls.length - n2 === 2 && r.calls[r.calls.length - 1] === "incremental", r.calls.slice(n2).join());
+      await r.clock.advance(TICK);
+      ok("once served, the next ordinary pass runs no incremental again", r.calls.length - n2 === 2);
+
+      // the safety interval
+      const n3 = r.calls.length;
+      await r.clock.advance(pr.MIRROR_SAFETY_MS);
+      ok("after the 30-minute safety interval an incremental runs by itself", r.calls.slice(n3).includes("incremental"), r.calls.slice(n3).join());
+
+      // not lost while the queue loop is busy; and a nudge during a pass
+      r.s.queueBusy = true;
+      const n4 = r.calls.length;
+      r.loop.nudge();
+      await r.clock.advance(0);
+      ok("a nudge while the queue loop is mid-round: nothing yet", r.calls.length === n4);
+      ok("watched: the pass the queue loop made wait comes back in 2 s", last(r) === pr.NUDGE_RETRY_MS, `${last(r)}`);
+      r.s.queueBusy = false;
+      await r.clock.advance(pr.NUDGE_RETRY_MS + 10);
+      ok("it is not lost: the pass runs as soon as the queue loop is free", r.calls.length - n4 === 1 && r.calls[r.calls.length - 1] === "incremental", r.calls.slice(n4).join());
+
+      let release: () => void = () => {};
+      r.s.hold = new Promise<void>((res) => { release = res; });
+      const n5 = r.calls.length;
+      r.loop.nudge();
+      await r.clock.advance(0);
+      r.loop.nudge();                                   // arrives during the pass
+      release(); r.s.hold = undefined;
+      await flush();
+      ok("a nudge during a pass is not lost: the next pass is 2 s away", last(r) === pr.NUDGE_RETRY_MS && r.calls.length - n5 === 1, `${last(r)} ${r.calls.length - n5}`);
+      await r.clock.advance(pr.NUDGE_RETRY_MS + 10);
+      ok("and it runs", r.calls.length - n5 === 2);
+
+      // the fall back
+      r.loop.setWatched(false);
+      const n6 = r.calls.length;
+      await r.clock.advance(TICK);
+      ok("the watcher falls back: the loop runs its incremental on every pass again", r.calls.length - n6 === 1 && r.calls[r.calls.length - 1] === "incremental", r.calls.slice(n6).join());
+      r.loop.stop();
+      r.loop.nudge();
+      await r.clock.advance(0);
+      ok("a stopped loop ignores a nudge", r.calls.length - n6 === 1);
+    }
   }
 
   // ═══ 6. The counter request ═════════════════════════════════════════════════════
-  section("6. THE COUNTER REQUEST ITSELF");
+  section("6. THE COUNTER REQUEST ITSELF, AND QUIET LOGGING");
   {
-    const xml = tc.countersRequest("ZZ TEST CO & SONS");
-    ok("it is the Company collection with Name, AltVchId and AltMstId, nothing else", /<TYPE>Company<\/TYPE>/.test(xml) && [...xml.matchAll(/<NATIVEMETHOD>([^<]+)<\/NATIVEMETHOD>/g)].map((m) => m[1]).join() === "Name,AltVchId,AltMstId");
-    ok("no wildcard, no filter, no entry blocks", !/\*/.test(xml.replace(/\$\$SysName/, "")) && !/<FILTER>|<SYSTEM|<FETCH>/.test(xml));
-    ok("the collection name equals the request id, ISMODIFY is No", /<ID>MkAlterId<\/ID>/.test(xml) && /<COLLECTION NAME="MkAlterId" ISMODIFY="No">/.test(xml));
-    ok("the company name is escaped", /ZZ TEST CO &amp; SONS/.test(xml));
-    const one = tc.countersFromXml(`<COMPANY NAME="ZZ A"><ALTVCHID>7</ALTVCHID><ALTMSTID>3</ALTMSTID></COMPANY>`, "ZZ A");
-    ok("a reply is read into both counters", one.vouchers === 7 && one.masters === 3);
-    const noM = tc.countersFromXml(`<COMPANY NAME="ZZ A"><ALTVCHID>7</ALTVCHID></COMPANY>`, "ZZ A");
-    ok("a reply with no master counter gives masters null, vouchers kept (never asked is not zero)", noM.vouchers === 7 && noM.masters === null);
+    // The request statusRoutine's readAlterId sent before P2.1 (a literal copy, from commit 6f9d260). It must stay byte for byte.
+    const PROVEN = (co: string) => `<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>MkAlterId</ID></HEADER>
+<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+<SVCURRENTCOMPANY>${co}</SVCURRENTCOMPANY></STATICVARIABLES>
+<TDL><TDLMESSAGE><COLLECTION NAME="MkAlterId" ISMODIFY="No"><TYPE>Company</TYPE>
+<NATIVEMETHOD>Name</NATIVEMETHOD><NATIVEMETHOD>AltVchId</NATIVEMETHOD>
+</COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>`;
+    ok("the counter request is byte-identical to the one the status check has always sent", tc.countersRequest("ZZ TEST CO") === PROVEN("ZZ TEST CO"));
+    ok("and with an escaped company name too", tc.countersRequest("ZZ A & B <CO>") === PROVEN("ZZ A &amp; B &lt;CO&gt;"));
+    const xml = tc.countersRequest("ZZ TEST CO");
+    ok("it names exactly Name and AltVchId on a Company: no AltMstId, no wildcard, no filter", [...xml.matchAll(/<NATIVEMETHOD>([^<]+)<\/NATIVEMETHOD>/g)].map((m) => m[1]).join() === "Name,AltVchId" && !/AltMstId/i.test(xml) && !/\*|<FILTER>|<SYSTEM/.test(xml.replace("$$SysName", "")));
+
+    const probe = tc.masterCounterProbeRequest("ZZ TEST CO");
+    ok("the master-counter probe is written down, on its own request id, asking for AltMstId", /<ID>MkAltMstProbe<\/ID>/.test(probe) && /COLLECTION NAME="MkAltMstProbe"/.test(probe) && /<NATIVEMETHOD>AltMstId<\/NATIVEMETHOD>/.test(probe));
+    const walk = (d: string): string[] => readdirSync(d).flatMap((n) => { const p = join(d, n); return statSync(p).isDirectory() ? walk(p) : /\.ts$/.test(n) ? [p] : []; });
+    const SRC = join(here, "..", "src");
+    const users = walk(SRC).filter((f) => !f.endsWith("tallyCounters.ts") && /probeMasterCounter|masterCounterProbeRequest|MkAltMstProbe|AltMstId/i.test(readFileSync(f, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1")));
+    ok("and nothing in server/src calls it or names AltMstId in code (comments aside)", users.length === 0, users.join(", "));
+
+    const one = tc.countersFromXml(`<COMPANY NAME="ZZ A"><NAME>ZZ A</NAME><ALTVCHID>7</ALTVCHID></COMPANY>`, "ZZ A");
+    ok("a reply is read into the counter and the company name", one.vouchers === 7 && one.name === "ZZ A");
+    ok("a reply with no counter gives null (never asked is not zero)", tc.countersFromXml(`<COMPANY NAME="ZZ A"></COMPANY>`, "ZZ A").vouchers === null);
     const wrong = tc.countersFromXml(`<COMPANY NAME="ZZ B"><ALTVCHID>1</ALTVCHID></COMPANY><COMPANY NAME="ZZ C"><ALTVCHID>2</ALTVCHID></COMPANY>`, "ZZ A");
-    ok("several companies and none the named one: both null, never another company's", wrong.vouchers === null && wrong.masters === null);
-    ok("an empty reply: both null", tc.countersFromXml("", "ZZ A").vouchers === null);
+    ok("several companies and none the named one: null, never another company's", wrong.vouchers === null && wrong.name === null);
+    ok("an empty reply: null", tc.countersFromXml("", "ZZ A").vouchers === null);
     ok("the timeout is 10 s", tc.COUNTER_READ_TIMEOUT_MS === 10_000);
     const seen: number[] = [];
     tallyMock.installMock(async (_u, _x, t) => { seen.push(t); return `<ENVELOPE><COMPANY NAME="ZZ A"><ALTVCHID>1</ALTVCHID></COMPANY></ENVELOPE>`; });
@@ -534,6 +667,28 @@ async function main(): Promise<void> {
     loud();
     tallyMock.uninstallMock();
     ok("readCounters sends the 10 s timeout; the status check's readAlterId keeps its 30 s", seen[0] === 10_000 && seen[1] === 30_000, seen.join());
+
+    // quiet logging: 28,800 successful reads a day must not write 28,800 log rows or console lines
+    const lines = () => (existsSync(LOG_PATH) ? readFileSync(LOG_PATH, "utf8").split("\n").filter(Boolean).length : 0);
+    let consoleLines = 0;
+    const origLog = console.log;
+    console.log = () => { consoleLines++; };
+    tallyMock.installMock(async () => `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION><COMPANY NAME="ZZ A"><ALTVCHID>1</ALTVCHID></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>`);
+    const l0 = lines();
+    for (let i = 0; i < 50; i++) await tc.readCounters("http://fake.invalid:9000", "ZZ A");
+    const afterOk = lines(), consoleOk = consoleLines;
+    // a different request on the same transport still logs, so the silence is about this read only
+    const OTHER = `<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>MkOther</ID></HEADER><BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES><TDL><TDLMESSAGE><COLLECTION NAME="MkOther" ISMODIFY="No"><TYPE>Company</TYPE><NATIVEMETHOD>Name</NATIVEMETHOD></COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>`;
+    await (await import("../src/tally.js")).tallyPost("http://fake.invalid:9000", OTHER, 5000, true);
+    const afterOther = lines(), consoleOther = consoleLines;
+    tallyMock.installMock(async () => `<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><LINEERROR>Could not set SVCurrentCompany</LINEERROR></DATA></BODY></ENVELOPE>`);
+    try { await tc.readCounters("http://fake.invalid:9000", "ZZ A"); } catch { /* a failure is what is being logged */ }
+    const afterFail = lines();
+    console.log = origLog;
+    tallyMock.uninstallMock();
+    ok("50 successful counter reads write no log row and no console line", afterOk === l0 && consoleOk === 0, `rows +${afterOk - l0}, console ${consoleOk}`);
+    ok("another request still logs (the silence is only for the routine read)", afterOther === afterOk + 1 && consoleOther > 0);
+    ok("a failed counter read is logged", afterFail === afterOther + 1, `rows +${afterFail - afterOther}`);
   }
 
   say(`\n  ${pass} passed, ${fail} failed\n`);

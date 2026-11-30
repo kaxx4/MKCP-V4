@@ -250,8 +250,10 @@ async function main(): Promise<void> {
     { name: "ChangeDetector.whatChanged", file: "services/changeDetector.ts", minRequests: 3,
       run: () => new changeDet.ChangeDetector().whatChanged(FAKE_URL, CO, { masterId: 5, transactionId: 7, fetchedAt: "2026-09-05T00:00:00Z" } as any) },
     { name: "reconcile (the Tally half)", file: "services/reconcile.ts", run: () => reconcileMod.reconcile(FAKE_URL, CO, "2026-09-01", "2026-09-05") },
-    // P2.1: the change watcher's counter read (every 3 s), through the real function; also the status check's readAlterId
+    // P2.1: the change watcher's counter read (every 3 s), through the real function; it is also what the status check's readAlterId sends
     { name: "tallyCounters.readCounters (the change watcher's read, every 3 s)", file: "services/tallyCounters.ts", run: () => countersMod.readCounters(FAKE_URL, CO) },
+    // P2.1: the master-counter probe is written down for the dummy run and called by nothing; it is held to the same rules so it cannot be a trap when it is first used
+    { name: "tallyCounters.masterCounterProbeRequest (unused until proved on the dummy)", file: "services/tallyCounters.ts", run: (c) => { c.xmls.push(countersMod.masterCounterProbeRequest(CO)); } },
     { name: "HEALTH_XML (company listing)", file: "tally.ts", run: (c) => { c.xmls.push(tallyMod.HEALTH_XML); } },
   ];
 
@@ -299,7 +301,7 @@ async function main(): Promise<void> {
     "services/changeDetector.ts": "Part A (ChangeDetector)",
     "services/reconcile.ts": "Part A (reconcile, Tally half)",
     "tally.ts": "Part A (HEALTH_XML)",
-    "services/tallyCounters.ts": "Part A (readCounters, the change watcher's counter read); also checked below for its exact field list",
+    "services/tallyCounters.ts": "Part A (readCounters, the change watcher's counter read; the unused AltMstId probe); also checked below for its exact field list",
     "services/statusRoutine.ts": "builds no request of its own since P2.1: readAlterId calls tallyCounters.readCounters (imports dotenv/config, so it is not run here)",
     "services/erpMirrorSync.ts": "Part A (its CollectionDefs through xmlBuilder)",
     "services/erpMasters.ts": "Part A (its defs through xmlBuilder)",
@@ -344,7 +346,7 @@ async function main(): Promise<void> {
   const counterXml = /`(<ENVELOPE>[^`]*MkAlterId[^`]*)`/.exec(counters)?.[1]?.replace(/\$\{[^}]*}/g, "ZZ TEST COMPANY");
   ok("the counter request (MkAlterId) is found in tallyCounters.ts and passes", !!counterXml && check(counterXml).length === 0, counterXml ? check(counterXml).join(" | ") : "could not find it");
   const counterFields = counterXml ? [...counterXml.matchAll(/<NATIVEMETHOD>([^<]*)<\/NATIVEMETHOD>/g)].map((m) => m[1]).join() : "";
-  ok("the counter request asks for exactly Name, AltVchId, AltMstId on a Company (the shape statusRoutine proved), no filter and no dates", counterFields === "Name,AltVchId,AltMstId" && /<TYPE>Company<\/TYPE>/.test(counterXml ?? "") && !/<FILTER>|SVFROMDATE|SVTODATE/.test(counterXml ?? ""));
+  ok("the voucher counter request asks for exactly Name and AltVchId on a Company (the shape statusRoutine proved: AltMstId is NOT asked for), no filter and no dates", counterFields === "Name,AltVchId" && !/AltMstId/i.test(counterXml ?? "") && /<TYPE>Company<\/TYPE>/.test(counterXml ?? "") && !/<FILTER>|SVFROMDATE|SVTODATE/.test(counterXml ?? ""));
   const status = readFileSync(join(SRC, "services", "statusRoutine.ts"), "utf8");
   ok("statusRoutine.ts no longer carries a request template of its own", !/<ENVELOPE>/.test(status));
   const watcherSrc = readFileSync(join(SRC, "services", "changeWatcher.ts"), "utf8");

@@ -727,28 +727,43 @@ let primary: PrimaryHandle | null = null;
 let preflightReporter: PreflightReporter | null = null;
 
 /**
- * P2.1: the change watcher. It reads Tally's two change counters every 3 s and, when one moves, asks the old mirror (`realtime`) and the ERP
- * mirror loop (`primary`) for one scan each, so neither scans Tally blind. Off with CHANGE_WATCHER=off (today's timed scans). It reads only
- * while something is listening (the old mirror running, or the primary mode started) and stands down while anything else holds Tally.
+ * P2.1: the change watcher (OFF unless CHANGE_WATCHER=on, until gate G5 is proved on the dummy). It reads Tally's voucher counter every 3 s and,
+ * when it moves, asks the old mirror (`realtime`) and the ERP mirror loop (`primary`) for one scan each. Both mirrors stand down their blind
+ * voucher scans ONLY while the watcher is healthy (`watcherHealthy`: reads work); if reads fail for 5 minutes they go back to their own timed
+ * scans, and return to being driven when reads work again. It reads only while something is listening, and stands down while anything else holds Tally.
  */
 let watcher: ChangeWatcher | null = null;
+let watcherHealthy = false;
 function watchedCompany(): string | null {
   return realtime.getStatus().company ?? (primary ? primary.status().company : null);
 }
+/** Tell both mirrors whether the watcher is healthy. Called when its health changes, and again whenever the primary mode starts (it may start later than the watcher). */
+function applyWatcherHealth(): void {
+  realtime.setWatched(watcherHealthy);
+  primary?.setMirrorWatched(watcherHealthy);
+}
 function startChangeWatcher(): void {
   if (watcher) return;
-  if (!changeWatcherOn()) { console.log("[watcher] CHANGE_WATCHER=off: timed scans, exactly as before"); return; }
+  if (!changeWatcherOn()) { console.log("[watcher] CHANGE_WATCHER is not on: timed scans, exactly as before"); return; }
   watcher = new ChangeWatcher({
     read: () => readCounters(TALLY, watchedCompany() ?? ""),
+    expectName: watchedCompany,
     nudge: (side) => realtime.nudge(side),
     kickMirror: () => primary?.nudgeMirror(),
     busy: () => isTallyBusy() || realtime.isBusy() || !!primary?.isBusy(),
     active: () => watchedCompany() !== null && (realtime.getStatus().running || primary !== null),
-    onMastersCounter: (ok) => realtime.setMastersCounter(ok),
+    onHealth: (ok) => { watcherHealthy = ok; applyWatcherHealth(); },
   });
-  realtime.setWatched(true);
   watcher.start();
 }
+/** Stop the watcher and hand both mirrors back to their own timers (shutdown, and /api/realtime/stop). */
+function stopChangeWatcher(): void {
+  watcher?.stop();
+  watcher = null;
+  watcherHealthy = false;
+  applyWatcherHealth();
+}
+process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is ending */ } });
 
 /**
  * D-M.286: the office PC provisions itself (officeProvision.ts) and reports its own preflight (primaryPreflight.ts). Both are OFF on a sandbox and
@@ -780,6 +795,7 @@ function startOfficeBoot(): void {
     onReady: () => {
       stopPushAgent();                       // the old push agent never runs beside the primary
       primary = startPrimaryMode(TALLY);
+      applyWatcherHealth();
       startReporter();
     },
   });
@@ -828,6 +844,7 @@ const httpServer = app.listen(PORT, BIND_HOST, () => {
   /* D-M.248: the single-primary mode (queue loop and mirror loop). OFF unless MKCP_PRIMARY_MODE=on; refuses to start, saying why, on any
      missing setting. The database switches live_claims and live_mirror still decide whether any work is handed out. */
   primary = startPrimaryMode(TALLY);
+  applyWatcherHealth();
   startOfficeBoot();
   startChangeWatcher();
 });
@@ -1169,10 +1186,12 @@ app.get("/api/realtime/status", (_req, res) => res.json({ ...realtime.getStatus(
 
 app.post("/api/realtime/start", async (_req, res) => {
   await realtime.start();
+  startChangeWatcher();                      // only when CHANGE_WATCHER=on; no-op if already running
   res.json(realtime.getStatus());
 });
 
 app.post("/api/realtime/stop", (_req, res) => {
+  stopChangeWatcher();
   realtime.stop();
   res.json(realtime.getStatus());
 });
