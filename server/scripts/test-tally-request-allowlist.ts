@@ -153,7 +153,7 @@ async function main(): Promise<void> {
   const [
     tallyRequest, tallyReports, tallyMock, tallyLog, tallyMod, xmlBuilder, collections, erpMirror, changeDet, safePush,
     erpJobAgent, localSession, billSettlement, tallyMasters, priceList, gstRates, numbering, masterJobs, masterPusher,
-    cashBuyer, reconcileMod, countersMod,
+    cashBuyer, reconcileMod, countersMod, deletionMod,
   ] = await Promise.all([
     import("../src/services/tallyRequest.js"), import("../src/services/tallyReports.js"), import("../src/services/tallyMock.js"),
     import("../src/services/tallyLog.js"), import("../src/tally.js"), import("../src/services/xmlBuilder.js"),
@@ -162,7 +162,7 @@ async function main(): Promise<void> {
     import("../src/services/billSettlement.js"), import("../src/services/tallyMasters.js"), import("../src/services/tallyPriceList.js"),
     import("../src/services/tallyGstRates.js"), import("../src/services/voucherNumbering.js"), import("../src/services/masterJobs.js"),
     import("../src/services/masterPusher.js"), import("../src/services/cashBuyerBackfill.js"), import("../src/services/reconcile.js"),
-    import("../src/services/tallyCounters.js"),
+    import("../src/services/tallyCounters.js"), import("../src/services/deletionCheck.js"),
   ]);
   tallyLog.configureTallyLog(join(tmpdir(), "mkcp-test-tally-request-allowlist-log.jsonl"));
 
@@ -254,6 +254,9 @@ async function main(): Promise<void> {
     { name: "tallyCounters.readCounters (the change watcher's read, every 3 s)", file: "services/tallyCounters.ts", run: () => countersMod.readCounters(FAKE_URL, CO) },
     // P2.1: the master-counter probe is written down for the dummy run and called by nothing; it is held to the same rules so it cannot be a trap when it is first used
     { name: "tallyCounters.masterCounterProbeRequest (unused until proved on the dummy)", file: "services/tallyCounters.ts", run: (c) => { c.xmls.push(countersMod.masterCounterProbeRequest(CO)); } },
+    // P2.2: the deletion check's trimmed voucher list, through its real entry point. It must be the ERP mirror's mark read, unchanged (checked below).
+    { name: "deletionCheck list read (the ERP mirror's own trimmed mark read)", file: "services/deletionCheck.ts", run: () => deletionMod.realDeletionDeps(FAKE_URL, null as never, () => CO).list(CO) },
+    { name: "deletionCheck counter read (the proven company check, before and after the list)", file: "services/deletionCheck.ts", run: () => deletionMod.realDeletionDeps(FAKE_URL, null as never, () => CO).counters(CO) },
     { name: "HEALTH_XML (company listing)", file: "tally.ts", run: (c) => { c.xmls.push(tallyMod.HEALTH_XML); } },
   ];
 
@@ -302,6 +305,7 @@ async function main(): Promise<void> {
     "services/reconcile.ts": "Part A (reconcile, Tally half)",
     "tally.ts": "Part A (HEALTH_XML)",
     "services/tallyCounters.ts": "Part A (readCounters, the change watcher's counter read; the unused AltMstId probe); also checked below for its exact field list",
+    "services/deletionCheck.ts": "Part A (its list read and counter read through the real entry points); builds no request of its own, checked below",
     "services/statusRoutine.ts": "builds no request of its own since P2.1: readAlterId calls tallyCounters.readCounters (imports dotenv/config, so it is not run here)",
     "services/erpMirrorSync.ts": "Part A (its CollectionDefs through xmlBuilder)",
     "services/erpMasters.ts": "Part A (its defs through xmlBuilder)",
@@ -351,6 +355,16 @@ async function main(): Promise<void> {
   ok("statusRoutine.ts no longer carries a request template of its own", !/<ENVELOPE>/.test(status));
   const watcherSrc = readFileSync(join(SRC, "services", "changeWatcher.ts"), "utf8");
   ok("changeWatcher.ts builds no Tally request (it only calls readCounters, through its caller)", !/<ENVELOPE>|<NATIVEMETHOD>|tallyPost\(/.test(watcherSrc.replace(/\/\*[\s\S]*?\*\//g, "")));
+  const delSrc = readFileSync(join(SRC, "services", "deletionCheck.ts"), "utf8");
+  ok("deletionCheck.ts builds no Tally request of its own (it reuses the mirror's mark read and the counter read)", !/<ENVELOPE>|<NATIVEMETHOD>|tallyPost\(/.test(delSrc.replace(/\/\*[\s\S]*?\*\//g, "")));
+  {
+    const sent: string[] = [];
+    tallyMock.installMock(async (_u, xml) => { sent.push(xml); return EMPTY_REPLY; });
+    try { await deletionMod.realDeletionDeps(FAKE_URL, null as never, () => CO).list(CO); } catch { /* an empty list is not what is being checked */ }
+    tallyMock.uninstallMock();
+    ok("the deletion check's list request is byte-identical to the ERP mirror's mark read (AlterID above 0, Guid, Date, AlterID, VoucherTypeName)", sent.length === 1 && sent[0] === xmlBuilder.buildChangedVoucherXml(erpMirror.ERP_MIRROR_MARK_DEF, CO, 0));
+    ok("and it names no entry block and no wildcard", sent.length === 1 && [...sent[0].matchAll(/<NATIVEMETHOD>([^<]*)<\/NATIVEMETHOD>/g)].map((m) => m[1]).sort().join() === "AlterID,Date,Guid,VoucherTypeName" && check(sent[0]).length === 0);
+  }
   ok("no listed file is stale (each exists)", Object.keys(SITES_BY_FILE).every((k) => { try { statSync(join(SRC, k)); return true; } catch { return false; } }));
 
   console.log("\n  " + "-".repeat(62));

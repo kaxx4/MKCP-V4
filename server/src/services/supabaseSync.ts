@@ -1103,6 +1103,89 @@ export class SupabaseSync {
     }
   }
 
+  /**
+   * P2.2: the mirror's own rows for these GUIDs, with what is needed to NAME each one (type, number, date, party) and its total.
+   * Null when it cannot answer; the caller then prunes nothing (a deletion nobody can name is not announced).
+   */
+  async mirrorVoucherDetails(company: string, guids: string[]): Promise<Array<Record<string, any>> | null> {
+    if (!this.client) return null;
+    const clean = (guids || []).filter((g): g is string => typeof g === "string" && g.length > 0);
+    const out: Array<Record<string, any>> = [];
+    try {
+      for (let i = 0; i < clean.length; i += 100) {
+        const chunk = clean.slice(i, i + 100);
+        const { data, error } = await this.withRetry("select mirror voucher details", async () => {
+          const res = await this.client!
+            .from("tally_vouchers")
+            .select("guid, voucher_type, voucher_number, date, party_ledger_name, ledger_entries, alter_id")
+            .eq("company", company)
+            .in("guid", chunk);
+          if (res.error && this.isTransient(res.error)) throw res.error;
+          return res;
+        });
+        if (error) { console.warn(`[Supabase] deletion check: mirror read failed (${error.message})`); return null; }
+        for (const r of data ?? []) out.push(r as any);
+      }
+      return out;
+    } catch (e: any) {
+      console.warn(`[Supabase] deletion check: mirror read threw (${e?.message || e})`);
+      return null;
+    }
+  }
+
+  /**
+   * P2.2: remove exactly these vouchers from the mirror because Tally no longer has them (deletionCheck.ts decided that; this only carries it out).
+   *
+   * It goes through the EXISTING per-day prune (`deleteVoucherOrphansForDays`: migration 019 with the mass-deletion guard of 026 and 047, so the
+   * guard's refusals stand here too and nothing in this method passes `p_force`), one day at a time. For each day the valid list is the mirror's own
+   * GUIDs on that day, read just now, MINUS the GUIDs being removed, so the database function can only delete what was named. Afterwards the named
+   * GUIDs are read again: only those really gone are reported removed, signalled (`op: "delete"`, after the commit) and listed in the change list
+   * (`erp_tally_change_events`, op deleted). It writes no `tally_sync_history` row on purpose: every open browser reloads on that row.
+   * Never throws; a day the guard refuses, or that cannot be read, is returned in `held` with its GUIDs and nothing on it is touched.
+   */
+  async pruneDeletedVouchers(
+    company: string,
+    rows: ReadonlyArray<Record<string, any>>,
+  ): Promise<{ removed: string[]; held: Array<{ day: string; guids: string[]; why: string }>; note: string }> {
+    const held: Array<{ day: string; guids: string[]; why: string }> = [];
+    if (!this.client) return { removed: [], held, note: "no database client" };
+    const named = rows.filter((r) => typeof r?.guid === "string" && r.guid && typeof r?.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(r.date));
+    const byDay = new Map<string, Set<string>>();
+    for (const r of named) {
+      const day = String(r.date).slice(0, 10);
+      if (!byDay.has(day)) byDay.set(day, new Set());
+      byDay.get(day)!.add(r.guid);
+    }
+    for (const r of rows) if (!named.includes(r)) held.push({ day: String(r?.date ?? "?"), guids: [String(r?.guid ?? "")], why: "the mirror row has no usable GUID or date" });
+    for (const [day, gone] of byDay) {
+      const fresh = await this.mirrorDayRows(company, day, day);
+      if (!fresh) { held.push({ day, guids: [...gone], why: "the mirror's rows for the day could not be read" }); continue; }
+      const present = new Set(fresh.map((f) => String(f.guid)));
+      const targets = [...gone].filter((g) => present.has(g));
+      if (targets.length === 0) continue;                                    // already gone
+      const valid = [...present].filter((g) => !gone.has(g));
+      const r = await this.deleteVoucherOrphansForDays(company, [day.replace(/-/g, "")], valid);
+      if (r.guardTripped) held.push({ day, guids: targets, why: "the mass-deletion guard refused it (a day losing too large a share of its rows); nothing was removed" });
+    }
+    // What is really gone now.
+    const all = named.map((r) => r.guid as string);
+    const still = await this.mirrorVoucherDetails(company, all);
+    if (!still) return { removed: [], held, note: "removed rows could not be confirmed; not announced" };
+    const left = new Set(still.map((s) => String(s.guid)));
+    const removedRows = named.filter((r) => !left.has(r.guid));
+    const removed = removedRows.map((r) => r.guid as string);
+    for (const r of named) if (left.has(r.guid) && !held.some((h) => h.guids.includes(r.guid))) held.push({ day: String(r.date).slice(0, 10), guids: [r.guid], why: "still in the mirror after the prune" });
+    if (removed.length > 0) {
+      await this.cleanupOrphanEntries(company);
+      await this.writeChangeEvents(deletedEvents(company, removedRows));
+      const signal = await emitMirrorChanges(this.client, company, removedRows.map((r) => ({
+        table: "tally_vouchers", pk: String(r.guid), op: "delete" as const, version: typeof r.alter_id === "number" ? r.alter_id : null,
+      })));
+      console.log(`[Supabase] deletion check: ${removed.length} voucher(s) removed; ${signal.note}`);
+    }
+    return { removed, held, note: removed.length ? `${removed.length} removed` : "nothing removed" };
+  }
+
   /** The mirror rows on these days (YYYYMMDD) that the pull did not bring back: what the per-day prune will remove. Null when it
    *  cannot tell, or when there are more than EVENT_CEILING (then nothing is listed rather than a part). */
   private async dayOrphans(company: string, days: string[], pulled: Set<string>): Promise<any[] | null> {

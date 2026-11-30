@@ -41,6 +41,8 @@ export const OFFLINE: string[][] = [
   ["test-change-watcher.ts"], ["test-alter-id-read.ts"],
   // P2.1 dummy-run follow-up (1-Dec-2026): a push is one held stretch of Tally and every background reader waits for it. Pure, simulated Tally.
   ["test-push-hold.ts"],
+  // P2.2 (1-Dec-2026): the deletion check (a list compare finds deletions; DELETION_CHECK=on only). Pure, fake Tally, fake database, fake clock.
+  ["test-deletion-check.ts"],
 ];
 export const LIVE: string[][] = [
   ["test-push-guard.ts", "--live", "--push"], ["test-edge-cases.ts"], ["test-push-fidelity-sandbox.ts", "--push"],
