@@ -89,6 +89,9 @@ export function runInGate<T>(label: string, fn: () => T): { out: T; done: () => 
   return { out, done: () => { gateTok.live = false; } };
 }
 
+/** Run `fn` with NO ambient context at all: not background, not held, not a gate step. For shared work started on behalf of whoever asks first (the gate's recovery probe), which must not take on the starter's context. */
+export function runNeutral<T>(fn: () => T): T { return als.exit(fn); }
+
 /** True while a push stretch holds Tally. A background reader that would rather skip a round than wait asks this. */
 export function isPushHeld(): boolean { return holds > 0; }
 /** What holds Tally now (for a log line), or null. */
