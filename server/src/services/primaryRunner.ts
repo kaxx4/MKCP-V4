@@ -26,6 +26,7 @@ import { tallyCompany } from "../config/company.js";
 import { JOB_BACKOFF_MAX_MS, jobPollMs, withJitter, backoffMs, leaseSecondsFor } from "./jobPoll.js";
 import { tallyPost } from "../tally.js";
 import { startQueueWake } from "./queueWake.js";
+import { makeBeatDetails } from "./agentBeat.js";
 import { ReadbackRunner, supabaseReadbackQueue, readbackVoucher, readbackTargetOf, READBACK_TIMEOUT_MS } from "./erpReadback.js";
 
 type Env = Record<string, string | undefined>;
@@ -690,6 +691,8 @@ function startPrimaryModeInner(tallyUrl: string, env: Env, deps: PrimaryDeps): P
     ...seams, companies: k.companies,
     /* lane agent-poll: the lease outlasts three healthy gaps between rounds, so a slower poll never lets it lapse (jobPoll.ts). */
     leaseSeconds: leaseSecondsFor(k.queuePollMs),
+    /* P2.8: the office PC's beat (time, version, whether Tally answers, the last counter) rides on the lease write, at most once a minute (agentBeat.ts). */
+    beatDetails: makeBeatDetails(),
   } as ConstructorParameters<typeof ErpJobAgent>[0]);
   /* Audit M1: the "Check again" readback. Read only (one filtered day read per ask, never a push), the pinned company only, real asks only
      (a sandbox answers the test ones). It is not a claim, so it runs whether or not live_claims is on. */

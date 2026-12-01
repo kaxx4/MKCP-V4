@@ -380,6 +380,18 @@ test('P2.1: the change watcher passes its offline suite (server/scripts/test-cha
   }
 });
 
+// ── P2.8: the office PC's beat (time, version, Tally answering, last counter) on the lease write, once a minute, no extra Tally request ──
+test('P2.8: the agent beat passes its offline suite (server/scripts/test-agent-beat.ts)', () => {
+  const tsx = join('server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  assert(existsSync(tsx), 'server/node_modules is missing - run: cd server && npm ci');
+  try {
+    execSync(`node "${tsx}" server/scripts/test-agent-beat.ts`, { stdio: 'pipe' });
+  } catch (e) {
+    const out = (e.stdout?.toString() ?? '').split(String.fromCharCode(10)).filter((l) => /FAIL|passed,/.test(l)).join(String.fromCharCode(10));
+    throw new Error('agent beat suite failed: ' + (out || e.message));
+  }
+});
+
 // ── Results ────────────────────────────────────────────────────────────────
 console.log(`\n${YELLOW}═══════════════════════════════════════${RESET}`);
 console.log(` Results: ${GREEN}${passed} passed${RESET}  ${RED}${failed} failed${RESET}`);

@@ -1,3 +1,4 @@
+import { tallyReach, isNoAnswerCode } from "./services/agentBeat.js";
 import * as http from "node:http";
 import { URL } from "node:url";
 import { XMLParser } from "fast-xml-parser";
@@ -275,6 +276,7 @@ function tallyPostNow(tallyUrl: string, xml: string, timeoutMs: number, rawMode:
       if (settled) return;
       settled = true;
       console.error(`[tally] ✗ ${label}: HARD DEADLINE after ${((Date.now() - t0) / 1000).toFixed(0)}s — destroying request`);
+      tallyReach.noAnswer(Date.now());   // P2.8
       req.destroy();
       reject(new Error(`Tally hard timeout: ${label} took longer than ${Math.round(timeoutMs / 1000)}s (wall-clock)`));
     }, timeoutMs + 5_000); // 5s grace beyond the socket timeout
@@ -335,6 +337,7 @@ function tallyPostNow(tallyUrl: string, xml: string, timeoutMs: number, rawMode:
           // BOM-aware (xml.ts): a UTF-16 reply decoded as UTF-8 has a NUL between
           // every character, fails the <DATA> check, and reads as a broken envelope.
           const body = decodeTallyBody(Buffer.concat(chunks));
+          tallyReach.answered(Date.now());   // P2.8: a reply came back, whatever it says (agentBeat.ts)
           try {
             const out = interpretResponse(xml, body, label, ms, totalBytes, timeoutMs, rawMode, "tally");
             settle(() => resolve(out));
@@ -352,10 +355,12 @@ function tallyPostNow(tallyUrl: string, xml: string, timeoutMs: number, rawMode:
     // Socket-level timeout — fires if NO DATA received for timeoutMs
     req.on("timeout", () => {
       console.error(`[tally] ✗ ${label}: TIMEOUT after ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+      if (!settled) tallyReach.noAnswer(Date.now());   // P2.8
       req.destroy(new Error(`Tally timeout: ${label} took longer than ${Math.round(timeoutMs / 1000)}s`));
     });
 
     req.on("error", (err: any) => {
+      if (!settled && isNoAnswerCode(err.code)) tallyReach.noAnswer(Date.now());   // P2.8 (a reset or an abort is not counted)
       if (err.code === "ECONNREFUSED") {
         settle(() => reject(new Error("Cannot connect to Tally at " + tallyUrl + " — is TallyPrime running with ODBC enabled on port 9000?")));
       } else if (err.code === "ECONNRESET") {

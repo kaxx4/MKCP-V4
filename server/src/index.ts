@@ -12,6 +12,7 @@ import { ChangeDetector } from "./services/changeDetector.js";
 import { SupabaseSync } from "./services/supabaseSync.js";
 import { RealtimeSync } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
+import { setBeatCounterSource } from "./services/agentBeat.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy } from "./services/tallyBusy.js";
@@ -755,11 +756,13 @@ function startChangeWatcher(): void {
     onHealth: (ok) => { watcherHealthy = ok; applyWatcherHealth(); },
   });
   watcher.start();
+  setBeatCounterSource(() => watcher?.status.counters?.vouchers ?? null);   // P2.8: the office PC's beat carries the last counter this watcher read
 }
 /** Stop the watcher and hand both mirrors back to their own timers (shutdown, and /api/realtime/stop). */
 function stopChangeWatcher(): void {
   watcher?.stop();
   watcher = null;
+  setBeatCounterSource(null);
   watcherHealthy = false;
   applyWatcherHealth();
 }

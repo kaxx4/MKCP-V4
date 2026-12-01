@@ -280,6 +280,12 @@ export interface ErpJobAgentOpts {
   now?: () => number;
   /** Is Tally answering normally? Used to clear "Tally may be showing a message" (D5). */
   probe?: () => Promise<boolean>;
+  /**
+   * P2.8: the details the lease write carries this round (agentBeat.ts `makeBeatDetails`): the base details plus a beat (time, version, whether Tally
+   * answers, the last counter) at most once a minute, otherwise null, which renews the lease and leaves the last details in the database. Absent:
+   * the base details every round, as before. It adds no database call and no Tally request.
+   */
+  beatDetails?: (base: Record<string, unknown>, now: number) => Record<string, unknown> | null;
   /** Refuse a job before Tally (defaults: sandbox test rules for is_test jobs). */
   refuse?: (job: ErpJob, company: string) => string | null;
   /**
@@ -315,7 +321,7 @@ export interface RunReport {
 export class ErpJobAgent {
   readonly nonce: string;
   readonly status: AgentStatus = { red: [], holder: null, lastHeartbeat: null, skewMs: null, tallyMayShowMessage: false };
-  private o: Required<Omit<ErpJobAgentOpts, "nonce" | "refuse" | "pin" | "probe" | "taken" | "stamp" | "masters" | "createMaster" | "masterIdOf">> & { refuse: NonNullable<ErpJobAgentOpts["refuse"]>; pin?: ErpJobAgentOpts["pin"]; probe?: ErpJobAgentOpts["probe"]; taken?: ErpJobAgentOpts["taken"]; stamp?: ErpJobAgentOpts["stamp"]; masters?: ErpJobAgentOpts["masters"]; createMaster?: ErpJobAgentOpts["createMaster"]; masterIdOf?: ErpJobAgentOpts["masterIdOf"] };
+  private o: Required<Omit<ErpJobAgentOpts, "nonce" | "refuse" | "pin" | "probe" | "beatDetails" | "taken" | "stamp" | "masters" | "createMaster" | "masterIdOf">> & { refuse: NonNullable<ErpJobAgentOpts["refuse"]>; pin?: ErpJobAgentOpts["pin"]; probe?: ErpJobAgentOpts["probe"]; beatDetails?: ErpJobAgentOpts["beatDetails"]; taken?: ErpJobAgentOpts["taken"]; stamp?: ErpJobAgentOpts["stamp"]; masters?: ErpJobAgentOpts["masters"]; createMaster?: ErpJobAgentOpts["createMaster"]; masterIdOf?: ErpJobAgentOpts["masterIdOf"] };
   private timeouts = 0;
 
   constructor(opts: ErpJobAgentOpts) {
@@ -405,9 +411,8 @@ export class ErpJobAgent {
 
   /** Take or renew the lease; false means do not claim this round. */
   async heartbeat(): Promise<boolean> {
-    const l = await this.o.queue.takeLease(this.nonce, this.o.leaseSeconds, {
-      nonce: this.nonce, tallyMayShowMessage: this.status.tallyMayShowMessage, red: this.status.red,
-    });
+    const base = { nonce: this.nonce, tallyMayShowMessage: this.status.tallyMayShowMessage, red: this.status.red };
+    const l = await this.o.queue.takeLease(this.nonce, this.o.leaseSeconds, this.o.beatDetails ? this.o.beatDetails(base, this.o.now()) : base);
     this.status.lastHeartbeat = new Date(this.o.now()).toISOString();
     this.status.holder = l.holder ?? null;
     this.status.skewMs = Math.abs(ms(l.db_now) - this.o.now());
@@ -579,7 +584,9 @@ export class ErpJobAgent {
        holds on the 30 s timer, from the claim on, so a slow Tally or a long list
        never lets the lease or a job lapse between steps. */
     const renew = setInterval(() => {
-      void this.o.queue.takeLease(this.nonce, this.o.leaseSeconds, { nonce: this.nonce, renewal: true }).catch(() => {});
+      /* P2.8: a renewal that carried its own details would wipe the beat the round wrote; with a beat source it goes through the same one-a-minute gate. */
+      const renewal = { nonce: this.nonce, renewal: true };
+      void this.o.queue.takeLease(this.nonce, this.o.leaseSeconds, this.o.beatDetails ? this.o.beatDetails(renewal, this.o.now()) : renewal).catch(() => {});
       for (const id of this.open) void this.o.queue.renew(this.nonce, id, this.o.jobLeaseSeconds).catch(() => {});
     }, this.o.renewEveryMs);
     try {
