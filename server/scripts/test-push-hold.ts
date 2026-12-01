@@ -372,6 +372,123 @@ async function main(): Promise<void> {
     quiet();
   }
 
+  // ═══ 6. Review fixes ═══════════════════════════════════════════════════════════
+  loud(); section("6. REVIEW FIXES: A QUEUED SYNC DOES NOT EXCUSE A CRASH; THE LONG WAIT IS LOGGED; A DEAD HOLD IS GONE; EVERY CALLER IS CLASSIFIED");
+  quiet();
+  {
+    // a pull sync that merely QUEUED behind the push raises the busy flag (syncGuard does on entry) but has no request on the wire: a real crash counts
+    fresh();
+    busy.beginTallyWork();
+    const queuedSync = busy.runAsBackground(() => tally.tallyPost(URL_, counters.countersRequest(COMPANY), 5_000, true));
+    let err1: unknown = null, err2: unknown = null;
+    try { await gate.withTallyHold(URL_, "crashing push 1", async () => { await gate.withTally(URL_, "step", async () => { await delay(5); throw new Error("simulated: Tally crashed"); }); }); } catch (e) { err1 = e; }
+    const after1 = gate.gateState().consecutiveFailures;
+    try { await gate.withTallyHold(URL_, "crashing push 2", async () => { await gate.withTally(URL_, "step", async () => { throw new Error("simulated: Tally crashed"); }); }); } catch (e) { err2 = e; }
+    await queuedSync;
+    busy.endTallyWork();
+    loud();
+    ok("a real crash in a push, with a sync only queued behind it (busy flag up, nothing on the wire), is a real failure, not 'busy'", !(err1 instanceof gate.TallyBusyError) && (err1 as Error)?.message === "simulated: Tally crashed" && after1 === 1, `${(err1 as Error)?.message} count ${after1}`);
+    ok("and it counts towards the circuit breaker: the second crash opens it", gate.gateState().state === "open" && !(err2 instanceof gate.TallyBusyError), gate.gateState().state);
+    quiet();
+    gate.resetGate();
+    // the old excuse still works when a pull really IS on the wire (TALLY-6): not inside a hold, a request of the pull in flight
+    busy.beginTallyWork();
+    let release: () => void = () => {};
+    const onWire = busy.runAsBackground(() => busy.gateBackgroundRequest(() => new Promise<void>((r) => { release = r; }), "pull"));
+    let err3: unknown = null;
+    try { await gate.withTally(URL_, "plain step", async () => { throw new Error("simulated: timeout"); }); } catch (e) { err3 = e; }
+    release(); await onWire; busy.endTallyWork();
+    loud();
+    ok("(control) a failure while a pull request is really on the wire is still reported as busy, not breaker evidence", err3 instanceof gate.TallyBusyError && gate.gateState().consecutiveFailures === 0);
+    quiet();
+    gate.resetGate();
+  }
+  {
+    // a push that waits long for a background request on the wire says so, naming the request
+    fresh();
+    busy.setHoldWaitLogMs(40);
+    const warns: string[] = [];
+    const realWarn = console.warn; console.warn = (...a: unknown[]) => { warns.push(a.join(" ")); };
+    slow.counter = 200;
+    const early = bgCounter();
+    await delay(15);
+    const r = await safe.safePush(URL_, COMPANY, payload("L"));
+    await early;
+    console.warn = realWarn;
+    busy.setHoldWaitLogMs(10_000);
+    loud();
+    ok("a push that waited past the limit for a background request logged it, with the push's name and the request's id", r.ok && warns.some((w) => /\[tallyHold\].*push Receipt.*waited.*MkAlterId/.test(w)), warns.join(" | "));
+    quiet();
+    fresh();
+    busy.setHoldWaitLogMs(40);
+    const warns2: string[] = [];
+    console.warn = (...a: unknown[]) => { warns2.push(a.join(" ")); };
+    await safe.safePush(URL_, COMPANY, payload("M"));
+    console.warn = realWarn;
+    busy.setHoldWaitLogMs(10_000);
+    loud();
+    ok("a push with nothing on the wire logs no wait", !warns2.some((w) => /tallyHold/.test(w)), warns2.join(" | "));
+    quiet();
+  }
+  {
+    // work a stretch spawns and leaves running (P2.7's push-to-mirror write is one) must not keep the stretch's pass
+    fresh();
+    const seen: { hold?: boolean; gate?: string | null; bg?: boolean; late?: string }[] = [];
+    await gate.withTallyHold(URL_, "spawner", async () => {
+      await gate.withTally(URL_, "a step", async () => {
+        setTimeout(() => { const c = busy.tallyCtx(); seen.push({ hold: !!c?.hold, gate: c?.gate ?? null, bg: !!c?.background }); }, 300);   // outlives the step and the stretch
+      });
+      void (async () => {
+        await delay(80);
+        const c = busy.tallyCtx();
+        let late = "queued";
+        try { await gate.withTally(URL_, "late step", async () => 1); } catch (e) { late = (e as Error).message; }
+        seen.push({ hold: !!c?.hold, gate: c?.gate ?? null, bg: !!c?.background, late });
+      })();
+    });
+    await delay(450);
+    loud();
+    ok("work spawned inside a step or a stretch sees no hold and no gate step after they end", seen.length === 2 && seen.every((x) => !x.hold && x.gate === null), JSON.stringify(seen));
+    ok("and its own withTally simply queues: no 'nested' error, no bypass of the chain", seen[1]?.late === "queued", seen[1]?.late);
+    quiet();
+    const bgSeen: boolean[] = [];
+    await busy.runAsBackground(async () => {
+      await gate.withTallyHold(URL_, "inside background", async () => { setTimeout(() => { bgSeen.push(!!busy.tallyCtx()?.background && !busy.tallyCtx()?.hold); }, 40); });
+      await delay(80);
+    });
+    loud();
+    ok("work spawned inside a stretch that a background flow started goes back to being background when the stretch ends", bgSeen.join() === "true", bgSeen.join());
+    quiet();
+  }
+  {
+    // the queue agent's reads are held stretches, one request each
+    fresh();
+    const { tallySeams, tallyPinSeam } = await import("../src/services/erpJobAgent.js");
+    const heldDuring: boolean[] = [];
+    const post = async (_u: string, xml: string): Promise<string> => { heldDuring.push(busy.isPushHeld()); return await transport(URL_, xml); };
+    const entry = { company: COMPANY, guid: GUID, from: "2026-04-01", to: "2027-03-31" } as never;
+    const seams = tallySeams(URL_, post);
+    try { await seams.companyLoaded(entry); } catch { /* the reply's shape does not matter, only that it was held */ }
+    await tallyPinSeam(URL_, post)(COMPANY).catch(() => null);
+    loud();
+    ok("the queue agent's company-list read and its pin check each ran as a held stretch", heldDuring.length >= 2 && heldDuring.every(Boolean), heldDuring.join());
+    ok("and nothing is left held afterwards", !busy.isPushHeld());
+    quiet();
+  }
+  {
+    // classification: each class of caller is marked in code
+    const src = (f: string) => readFileSync(join(here, "..", "src", f), "utf8");
+    loud();
+    const idx = src("index.ts");
+    ok("index.ts: every route handler is background work (one middleware); read routes and the health ping answer busy while a push is held; the preflight listing is background",
+      /app\.use\(\(_req, _res, next\) => \{ runAsBackground\(\(\) => next\(\)\); \}\)/.test(idx) && /tallyOccupied = \(\): boolean => isTallyBusy\(\) \|\| isPushHeld\(\)/.test(idx) && (idx.match(/if \(tallyOccupied\(\)\)/g) ?? []).length >= 4 && /runAsBackground\(\(\) => tallyPost\(TALLY, HEALTH_XML, 10_000, true\)\)/.test(idx));
+    ok("pushAgent.ts: its health ping skips while a push is held and is background", /isTallyBusy\(\) \|\| isPushHeld\(\)\) return true/.test(src("services/pushAgent.ts")) && /runAsBackground\(\(\) => tallyPost\(tallyUrl, HEALTH_XML/.test(src("services/pushAgent.ts")));
+    const ja = src("services/erpJobAgent.ts");
+    ok("erpJobAgent.ts: find, stamp, numbers, company list, masters, master write, master id and the pin are each a held stretch", ["queue find", "queue stamp", "queue numbers", "queue company list", "queue masters", "queue master write", "queue master id", "queue pin"].every((l) => ja.includes(`"${l}"`)));
+    ok("primaryRunner.ts: the readback runner's read is a held stretch", /withTallyHold\(k\.tallyUrl, "queue readback"/.test(src("services/primaryRunner.ts")));
+    quiet();
+  }
+
   tallyMock.uninstallMock();
   loud();
   say(`\n  ${pass} passed, ${fail} failed\n`);

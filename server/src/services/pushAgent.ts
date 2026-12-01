@@ -23,7 +23,7 @@ import os from "os";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { tallyPost, HEALTH_XML } from "../tally.js";
 import { safePush } from "./safePush.js";
-import { isTallyBusy } from "./tallyBusy.js";
+import { isTallyBusy, isPushHeld, runAsBackground } from "./tallyBusy.js";
 import { TallyBusyError } from "./tallyGate.js";
 import type { VoucherPayload, PushResult } from "../types.js";
 import { refuseSharedWrite } from "./tallyRole.js";
@@ -125,9 +125,10 @@ export function getAgentClient() { return client; }
 // ── Tally health (reuses the frozen tally.ts health envelope) ────────────────────
 async function isTallyHealthy(): Promise<boolean> {
   // A pull-sync in flight already proves Tally is up — don't add a competing ping.
-  if (isTallyBusy()) return true;
+  if (isTallyBusy() || isPushHeld()) return true;
   try {
-    await tallyPost(tallyUrl, HEALTH_XML, 3_000);
+    // Background: if a push takes the hold between the check above and the ping, the ping waits for it instead of landing beside it.
+    await runAsBackground(() => tallyPost(tallyUrl, HEALTH_XML, 3_000));
     return true;
   } catch {
     return false;

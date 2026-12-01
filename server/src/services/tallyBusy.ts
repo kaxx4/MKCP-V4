@@ -39,26 +39,54 @@ export function isTallyBusy(): boolean { return active > 0; }
 // exactly as before. There is no second lock.
 import { AsyncLocalStorage } from "node:async_hooks";
 
-interface TallyCtx {
+/* The context of one async flow. `hold` and `gate` carry a token that goes dead when the stretch or the step ends, so work that was started
+   inside one and outlives it (a setTimeout, an unawaited promise: P2.7's push-to-mirror write is one) does not keep a pass it no longer has. */
+interface Tok { live: boolean }
+interface RawCtx { background?: boolean; hold?: boolean; holdTok?: Tok; gate?: string | null; gateTok?: Tok }
+/** What callers see: only what is still true. */
+export interface TallyCtx {
   /** Work that must give way to a push. */
   background?: boolean;
-  /** This async flow IS the push stretch: its own requests pass. */
+  /** This async flow IS the live push stretch: its own requests pass. */
   hold?: boolean;
   /** Re-entrancy guard for `withTally` (replaces the old process-wide `inside` flag, which also tripped on merely concurrent callers). */
   gate?: string | null;
 }
-const als = new AsyncLocalStorage<TallyCtx>();
+const als = new AsyncLocalStorage<RawCtx>();
 let holds = 0;
 let heldLabel: string | null = null;
 let bgActive = 0;
+/** Requests started by background work, ever (a counter: the gate compares it before and after a step to know whether a background request was on the wire during it). */
+let bgStarted = 0;
+const bgOnWire = new Map<number, string>();
+let bgSeq = 0;
 let releaseWaiters: Array<() => void> = [];
 let drainWaiters: Array<() => void> = [];
+/** A push that has waited this long for background requests on the wire says so (with their kind). Settable for the tests. */
+let holdWaitLogMs = 10_000;
+export function setHoldWaitLogMs(ms: number): void { holdWaitLogMs = ms; }
 
-/** The context of the running async flow, or undefined. */
-export function tallyCtx(): TallyCtx | undefined { return als.getStore(); }
-/** Run `fn` with a patch on the context (a copy, so the caller's own context is not touched). */
-export function runWithTallyCtx<T>(patch: Partial<TallyCtx>, fn: () => T): T {
-  return als.run({ ...(als.getStore() ?? {}), ...patch }, fn);
+/** The context of the running async flow as it is NOW (a dead hold or step is gone), or undefined. */
+export function tallyCtx(): TallyCtx | undefined {
+  const c = als.getStore();
+  if (!c) return undefined;
+  const hold = !!c.hold && c.holdTok?.live === true;
+  const gate = c.gate && c.gateTok?.live ? c.gate : null;
+  if (!c.background && !hold && !gate) return undefined;
+  return { background: !!c.background && !hold, hold, gate };
+}
+/** Run `fn` as the live push stretch. The pass goes dead the moment `done()` is called (the stretch ended). */
+export function runInHold<T>(fn: () => T): { out: T; done: () => void } {
+  const holdTok: Tok = { live: true };
+  const prev = als.getStore() ?? {};
+  const out = als.run({ ...prev, hold: true, holdTok, gate: null, gateTok: undefined }, fn);
+  return { out, done: () => { holdTok.live = false; } };
+}
+/** Run `fn` as one live gate step labelled `label` (see `withTally`). */
+export function runInGate<T>(label: string, fn: () => T): { out: T; done: () => void } {
+  const gateTok: Tok = { live: true };
+  const out = als.run({ ...(als.getStore() ?? {}), gate: label, gateTok }, fn);
+  return { out, done: () => { gateTok.live = false; } };
 }
 
 /** True while a push stretch holds Tally. A background reader that would rather skip a round than wait asks this. */
@@ -67,19 +95,26 @@ export function isPushHeld(): boolean { return holds > 0; }
 export function pushHeldLabel(): string | null { return holds > 0 ? heldLabel : null; }
 /** How many background requests are on the wire right now (for the tests and the status). */
 export function backgroundInFlight(): number { return bgActive; }
+/** How many background requests have ever been started: compare before and after a piece of work to learn whether one went out meanwhile. */
+export function backgroundStartCount(): number { return bgStarted; }
 
 /** Mark `fn` and everything it awaits as background work: each Tally request waits while a push is held. A push stretch started inside keeps its own pass. */
 export function runAsBackground<T>(fn: () => T): T {
-  return als.getStore()?.hold ? fn() : runWithTallyCtx({ background: true }, fn);
+  const c = tallyCtx();
+  if (c?.hold) return fn();
+  const prev = als.getStore() ?? {};
+  return als.run({ ...prev, background: true }, fn);
 }
 
-/** Used by `tallyPost`: a background request waits for a held push to finish, and counts as on the wire until it settles. Anything else passes straight through. */
-export function gateBackgroundRequest<T>(fn: () => Promise<T>): Promise<T> {
-  const c = als.getStore();
+/** Used by `tallyPost`: a background request waits for a held push to finish, and counts as on the wire until it settles. Anything else passes straight through. `label` is the request's id, for the log. */
+export function gateBackgroundRequest<T>(fn: () => Promise<T>, label = "request"): Promise<T> {
+  const c = tallyCtx();
   if (!c?.background || c.hold) return fn();
   const start = (): Promise<T> => {
-    bgActive++;
-    const done = (): void => { bgActive--; if (bgActive === 0) { const w = drainWaiters; drainWaiters = []; for (const f of w) f(); } };
+    bgActive++; bgStarted++;
+    const n = ++bgSeq;
+    bgOnWire.set(n, label);
+    const done = (): void => { bgActive--; bgOnWire.delete(n); if (bgActive === 0) { const w = drainWaiters; drainWaiters = []; for (const f of w) f(); } };
     let p: Promise<T>;
     try { p = fn(); } catch (e) { done(); throw e; }
     return p.then((v) => { done(); return v; }, (e) => { done(); throw e; });
@@ -94,7 +129,15 @@ export function gateBackgroundRequest<T>(fn: () => Promise<T>): Promise<T> {
 /** Take the hold: from now no new background request starts; resolves when the ones already on the wire have finished. Only `withTallyHold` calls it, once it owns the gate's chain. */
 export async function acquirePushHold(label: string): Promise<void> {
   holds++; heldLabel = label;
-  while (bgActive > 0) await new Promise<void>((r) => drainWaiters.push(r));
+  if (bgActive === 0) return;
+  const t0 = Date.now();
+  const warn = setTimeout(() => {
+    if (bgActive > 0) console.warn(`[tallyHold] "${label}" has waited ${Math.round((Date.now() - t0) / 1000)} s for ${bgActive} background request(s) already on the wire to finish: ${[...bgOnWire.values()].join(", ")}`);
+  }, holdWaitLogMs);
+  warn.unref?.();
+  try {
+    while (bgActive > 0) await new Promise<void>((r) => drainWaiters.push(r));
+  } finally { clearTimeout(warn); }
 }
 /** Give the hold back and let every waiting background request go. */
 export function releasePushHold(): void {

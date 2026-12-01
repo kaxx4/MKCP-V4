@@ -26,6 +26,7 @@ import { tallyCompany } from "../config/company.js";
 import { JOB_BACKOFF_MAX_MS, jobPollMs, withJitter, backoffMs, leaseSecondsFor } from "./jobPoll.js";
 import { tallyPost } from "../tally.js";
 import { runAsBackground } from "./tallyBusy.js";
+import { withTallyHold } from "./tallyGate.js";
 import { startQueueWake } from "./queueWake.js";
 import { makeBeatDetails } from "./agentBeat.js";
 import { ReadbackRunner, supabaseReadbackQueue, readbackVoucher, readbackTargetOf, READBACK_TIMEOUT_MS } from "./erpReadback.js";
@@ -701,7 +702,7 @@ function startPrimaryModeInner(tallyUrl: string, env: Env, deps: PrimaryDeps): P
      (a sandbox answers the test ones). It is not a claim, so it runs whether or not live_claims is on. */
   const readback = new ReadbackRunner({
     queue: supabaseReadbackQueue(c, k.machine, k.key), wantTest: false, company: k.company, pollMs: k.queuePollMs,
-    find: (ask) => readbackVoucher((xml) => post(k.tallyUrl, xml, READBACK_TIMEOUT_MS), k.company, readbackTargetOf(ask)),
+    find: (ask) => withTallyHold(k.tallyUrl, "queue readback", () => readbackVoucher((xml) => post(k.tallyUrl, xml, READBACK_TIMEOUT_MS), k.company, readbackTargetOf(ask))),
     pin: async () => (await seams.pin(k.company))?.reason ?? null,
     log: (l) => log(`[primary readback] ${l}`),
   });
