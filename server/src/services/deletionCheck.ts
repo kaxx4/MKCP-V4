@@ -30,6 +30,10 @@
  *     then, was in Tally before the list was read, and its absence is a real deletion. Only a voucher the first look cannot vouch for (a newer
  *     or unknown AlterID), or a counter that went backwards, defers the run.
  *  7. Every missing voucher can be named from the mirror's own row.
+ * A THIN DAY IS HELD, ON PURPOSE. The prune goes through the existing 20 % mass-deletion guard (migrations 026 and 047), and this check never overrides
+ * it. A day with 4 or fewer vouchers that loses 1 is 25 % or more of its rows, so the guard holds it: it is reported as held ("the mass-deletion
+ * guard refused it"), nothing is removed, and it stays in the mirror until the operator overrides the guard. That is the guard working, not a fault
+ * here, and the guard is not changed.
  * The prune itself is `SupabaseSync.pruneDeletedVouchers`: the existing per-day prune with its mass-deletion guard, one named GUID at a time in
  * effect, never a broad delete; days the guard refuses are reported as held, not forced.
  *
@@ -245,9 +249,11 @@ export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = 
     const rows = missingGuids.map((g) => byGuid.get(g)!);
     if (forward) {
       /* The counter moved forward. A delete does that (by 2), so it is not a reason to wait; a create does too, and that voucher could be missing from
-         the list only because it is newer than the list. A row whose AlterID is at or below the first counter existed before the list was read. */
+         the list only because it is newer than the list. A row whose AlterID is above 0 and at or below the first counter existed before the list was
+         read. An AlterID of 0 (or less) means "not known", exactly like a missing one: Tally never gives 0, the converter writes it for a field that
+         was absent, and it must never pass as old. */
       const first = c0.vouchers as number;
-      const newer = rows.filter((r) => !(typeof r.alter_id === "number" && Number.isFinite(r.alter_id) && r.alter_id <= first));
+      const newer = rows.filter((r) => !(typeof r.alter_id === "number" && Number.isFinite(r.alter_id) && r.alter_id > 0 && r.alter_id <= first));
       if (newer.length > 0) {
         log(`Tally's voucher counter moved (${c0.vouchers} to ${c1.vouchers}) while the lists were compared and ${newer.length} missing voucher(s) are newer than, or cannot be placed before, the first look; nothing pruned, trying again soon`);
         return report("deferred", "Tally's voucher counter moved while the lists were compared", { listed: list.length, mirrored, missing: missingGuids.length });

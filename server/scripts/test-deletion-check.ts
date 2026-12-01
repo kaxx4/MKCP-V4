@@ -253,6 +253,16 @@ async function main(): Promise<void> {
     const k = fake({ rows: noAlter, gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5002, name: CO }] });
     const rk = await dc.runDeletionCheck(k.deps);
     ok("a mirror row with no AlterID cannot be placed before the first look: a move defers", rk.state === "deferred" && k.calls.prunes.length === 0);
+    const zero = mkRows().map((x) => ({ ...x, alter_id: 0 }));
+    const kz = fake({ rows: zero, gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5002, name: CO }] });
+    const rz = await dc.runDeletionCheck(kz.deps);
+    ok("a mirror row with an AlterID of 0 means not known, like null: a move defers and nothing is pruned", rz.state === "deferred" && kz.calls.prunes.length === 0, `${rz.state}`);
+    const neg = mkRows().map((x) => ({ ...x, alter_id: -3 }));
+    const kn = fake({ rows: neg, gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5002, name: CO }] });
+    ok("and a negative one is the same", (await dc.runDeletionCheck(kn.deps)).state === "deferred" && kn.calls.prunes.length === 0);
+    const oneZero = mkRows().map((x) => (x.guid === GONE2[0] ? { ...x, alter_id: 0 } : x));
+    const k1 = fake({ rows: oneZero, gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5002, name: CO }] });
+    ok("one missing voucher with an AlterID of 0 among otherwise old ones holds the whole run back", (await dc.runDeletionCheck(k1.deps)).state === "deferred" && k1.calls.prunes.length === 0);
     const still = fake({ gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5000, name: CO }] });
     ok("(control) a counter that did not move prunes as before", (await dc.runDeletionCheck(still.deps)).state === "pruned");
   }
