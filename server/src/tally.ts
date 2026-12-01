@@ -8,6 +8,7 @@ import { decodeTallyBody, decodeXmlEntities } from "./services/xml.js";
 import { companyRefusal, companyNamed, practiceGuidProblem, guidCheckRequired } from "./services/tallyRole.js";
 import { primaryModeOn, primaryPinFailure, isImportRequest, PinRefused } from "./services/primaryMode.js";
 import { tallyLane } from "./services/tallyLane.js";
+import { gateBackgroundRequest } from "./services/tallyBusy.js";
 
 // ─────────────────────────────────────────────────────────────────────
 // XML Parser ───────────────────────────────────────────────────────────
@@ -185,6 +186,12 @@ function interpretResponse(
  * @param signal    Optional AbortSignal to cancel the request externally
  */
 export function tallyPost(tallyUrl: string, xml: string, timeoutMs = 300_000, rawMode = false, signal?: AbortSignal): Promise<any> {
+  /* A background reader (watcher, old mirror, scans, pull syncs: tallyBusy.ts `runAsBackground`) waits here while a push holds Tally, and a push
+     starts only when none is on the wire. Everything else passes straight through. The wait is outside the request's own timeout. */
+  return gateBackgroundRequest(() => tallyPostGated(tallyUrl, xml, timeoutMs, rawMode, signal));
+}
+
+function tallyPostGated(tallyUrl: string, xml: string, timeoutMs: number, rawMode: boolean, signal?: AbortSignal): Promise<any> {
   /* #128 — this laptop talks only to the practice company, identified by GUID.
      The name check and the GUID check both run before the mock and before the
      socket, so a refused request sends no XML. The company listing names no

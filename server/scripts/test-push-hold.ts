@@ -1,0 +1,381 @@
+/**
+ * A push is ONE held stretch of Tally, and every background reader waits for it (dummy-TallyPrime run, 1-Dec-2026, finding 3). OFFLINE: a
+ * simulated Tally (the guardrail runner's SimTally, wrapped so every request is timed) answers through the real `tallyPost()` and the real
+ * `safePush`; no Tally, no Supabase, no socket.
+ *
+ *   MKCP_TALLY_ROLE=sandbox npx tsx server/scripts/test-push-hold.ts
+ *
+ * On the dummy the old mirror's master poll went out beside the push's own ledger read, and the watcher's counter read went in between the
+ * push's import and its read-back (once it timed out behind a 23 s read-back). What this proves, with real timers and a request timeline:
+ *   1  the lock itself: a held stretch runs its own `withTally` steps straight through; nesting is refused; concurrent callers queue (no false
+ *      "nested" error); a throwing stretch lets go; two pushes never overlap; a hold waits for the chain's earlier users
+ *   2  RED FIRST, the old behaviour: the same push done as separate gate steps lets a background request in between (so this test can fail)
+ *   3  a real `safePush` (masters primed, Agst Ref bills read, import, read-back) against the simulated Tally:
+ *        a background request issued DURING the push waits, runs after it, and succeeds (never fails); none starts between the push's own
+ *        requests, settle gaps included; one already on the wire when the push is asked for finishes first; a poll every 5 ms through the
+ *        whole push still never lands inside it
+ *   4  every kind of background reader: the change watcher's own counter read (no error, no fail count, no fall back), a tick of the old
+ *      mirror (a tick under way when the push comes, and one started during it), a pass of the ERP mirror loop, the status check's counter
+ *      read, a pull-sync route's work
+ *   5  no push in flight: background requests are not slowed or serialised against each other
+ */
+import { readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as http from "node:http";
+import * as net from "node:net";
+
+process.env.MKCP_OFFLINE = "true";
+for (const k of Object.keys(process.env)) {
+  if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k) || k === "CHANGE_WATCHER") delete process.env[k];
+}
+process.env.MKCP_TALLY_ROLE = "sandbox";
+const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
+const refuseSocket = (): never => { throw new Error(REAL_SOCKET_ERROR); };
+(http as any).request = refuseSocket;
+(http as any).get = refuseSocket;
+(net.Socket.prototype as any).connect = refuseSocket;
+(globalThis as any).fetch = refuseSocket;
+
+const here = dirname(fileURLToPath(import.meta.url));
+let pass = 0, fail = 0;
+const realLog = console.log.bind(console);
+const say = (s: string) => process.stdout.write(s + "\n");
+const ok = (label: string, cond: boolean, detail = "") => {
+  if (cond) { pass++; say(`  ok    ${label}`); } else { fail++; say(`  FAIL  ${label}${detail ? "  -  " + detail : ""}`); }
+};
+const section = (s: string) => say(`\n  ${s}\n  ${"-".repeat(66)}`);
+const quiet = () => { console.log = () => {}; console.warn = () => {}; console.error = () => {}; };
+const loud = () => { console.log = realLog; };
+const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+const URL_ = "http://fake.invalid:9000";
+const GUID = "GUID-ZZ-HOLD-TEST";
+
+async function main(): Promise<void> {
+  const fx = await import("./guardrails/fixtures.js");
+  process.env.MKCP_PRACTICE_COMPANY = fx.COMPANY;
+  process.env.MKCP_PRACTICE_COMPANY_GUID = GUID;
+  const [{ SimTally }, tallyMock, busy, gate, safe, tally, masters, counters, cw, rtMod, pr, statusRoutine, detMod] = await Promise.all([
+    import("./guardrails/simulate.js"), import("../src/services/tallyMock.js"), import("../src/services/tallyBusy.js"),
+    import("../src/services/tallyGate.js"), import("../src/services/safePush.js"), import("../src/tally.js"),
+    import("../src/services/tallyMasters.js"), import("../src/services/tallyCounters.js"), import("../src/services/changeWatcher.js"),
+    import("../src/services/realtimeSync.js"), import("../src/services/primaryRunner.js"), import("../src/services/statusRoutine.js"),
+    import("../src/services/changeDetector.js"),
+  ]);
+  const COMPANY = fx.COMPANY;
+
+  // ── The timed simulated Tally ─────────────────────────────────────────────────────
+  type Kind = "push" | "bg" | "other";
+  interface Hit { id: string; kind: Kind; s: number; e: number }
+  const sim = new SimTally(fx.fixtureOpenBills());
+  let hits: Hit[] = [];
+  let voucherCounter = 100;
+  const DELAY: Record<string, number> = { IMPORT: 40, MkVerify: 80, MkBills: 40, MkAlterId: 8, MkChanged: 30, "List of Companies": 4 };
+  const slow = { counter: 0 };   // extra milliseconds on a counter read, for the "already on the wire" scenario
+  const head = `<ENVELOPE><HEADER><VERSION>1</VERSION><STATUS>1</STATUS></HEADER><BODY><DATA><COLLECTION>`;
+  const tail = `</COLLECTION></DATA></BODY></ENVELOPE>`;
+  const inner = sim.transport();
+  const transport = async (url: string, xml: string): Promise<string> => {
+    const imp = /<TALLYREQUEST>\s*Import/i.test(xml);
+    const id = imp ? "IMPORT" : (/<ID[^>]*>([^<]+)<\/ID>/i.exec(xml)?.[1]?.trim() ?? "");
+    const kind: Kind = imp || id === "MkBills" || id === "MkVerify" ? "push" : id === "MkAlterId" || id === "MkChanged" ? "bg" : "other";
+    const hit: Hit = { id, kind, s: Date.now(), e: 0 };
+    hits.push(hit);
+    try {
+      await delay((DELAY[id] ?? 5) + (id === "MkAlterId" ? slow.counter : 0));
+      if (id === "List of Companies") return `${head}<COMPANY NAME="${COMPANY}"><GUID>${GUID}</GUID></COMPANY>${tail}`;
+      if (id === "MkAlterId") return `${head}<COMPANY NAME="${COMPANY}"><NAME TYPE="String">${COMPANY}</NAME><ALTVCHID TYPE="Number">${voucherCounter}</ALTVCHID></COMPANY>${tail}`;
+      if (id === "MkChanged") return head + tail;
+      return await inner(url, xml);
+    } finally { hit.e = Date.now(); }
+  };
+  const fresh = () => { hits = []; slow.counter = 0; tally.resetListingCache(); gate.resetGate(); masters.primeMastersForTest(fx.fixtureMasters()); };
+  const payload = (n: string) => {
+    const p = fx.receipt(`ZZ/HOLD/${n}`, fx.PARTY_LOCAL, 1000, "Agst Ref", "26-27/0460");
+    p.remoteId = `MKCP|ZZHOLD|${n}`;
+    return p;
+  };
+  /** The push's own span: first push-kind request start to last push-kind request end. */
+  const pushSpan = () => {
+    const p = hits.filter((h) => h.kind === "push");
+    return p.length ? { s: Math.min(...p.map((h) => h.s)), e: Math.max(...p.map((h) => h.e)) } : null;
+  };
+  const bgInside = () => { const sp = pushSpan(); return sp ? hits.filter((h) => h.kind === "bg" && h.s < sp.e && h.e > sp.s) : []; };
+  const bgBefore = (t: number) => hits.filter((h) => h.kind === "bg" && h.s < t);
+  const bgCounter = (): Promise<number | null> => busy.runAsBackground(async () => (await counters.readCounters(URL_, COMPANY, 5_000)).vouchers);
+
+  tallyMock.installMock(transport);
+  quiet();
+
+  // ═══ 1. The lock itself ═════════════════════════════════════════════════════════
+  loud(); section("1. THE LOCK: ONE HELD STRETCH, NO SECOND LOCK");
+  quiet();
+  {
+    gate.resetGate();
+    const order: string[] = [];
+    const held = gate.withTallyHold(URL_, "stretch", async () => {
+      order.push(`start held=${busy.isPushHeld()} label=${busy.pushHeldLabel()}`);
+      await gate.withTally(URL_, "step 1", async () => { order.push("step 1"); await delay(10); });
+      await gate.withTally(URL_, "step 2", async () => { order.push("step 2"); await delay(10); });
+      // a second hold taken from inside the stretch (the renumbered retry, a bank plan's pushes) simply runs
+      await gate.withTallyHold(URL_, "inner stretch", async () => { order.push("inner"); });
+      order.push("end");
+    });
+    const after = gate.withTally(URL_, "queued after", async () => { order.push("queued"); });
+    await Promise.all([held, after]);
+    loud();
+    ok("a stretch runs its own withTally steps and a nested stretch straight through, and a caller queued behind it waits for the end", order.join(" | ") === "start held=true label=stretch | step 1 | step 2 | inner | end | queued", order.join(" | "));
+    ok("the hold is let go at the end", !busy.isPushHeld() && busy.pushHeldLabel() === null);
+    quiet();
+
+    let nested = "";
+    try { await gate.withTally(URL_, "outer", async () => { await gate.withTally(URL_, "inner", async () => 1); }); } catch (e) { nested = (e as Error).message; }
+    let holdInGate = "";
+    try { await gate.withTally(URL_, "outer2", async () => { await gate.withTallyHold(URL_, "h", async () => 1); }); } catch (e) { holdInGate = (e as Error).message; }
+    let nestedInHold = "";
+    try { await gate.withTallyHold(URL_, "h2", async () => { await gate.withTally(URL_, "a", async () => { await gate.withTally(URL_, "b", async () => 1); }); }); } catch (e) { nestedInHold = (e as Error).message; }
+    loud();
+    ok("nesting a gate step inside a gate step is still refused (and says so, not a hang)", /was called inside withTally\("outer"\)/.test(nested), nested);
+    ok("taking a hold from inside a gate step is refused too", /withTallyHold\("h"\) was called inside withTally\("outer2"\)/.test(holdInGate), holdInGate);
+    ok("a gate step inside a gate step inside a stretch is refused", /was called inside withTally\("a"\)/.test(nestedInHold), nestedInHold);
+    quiet();
+
+    // two callers at once: the second queues (the old process-wide flag threw "nested" for it)
+    const seen: string[] = [];
+    let err = "";
+    try {
+      await Promise.all([
+        gate.withTally(URL_, "first", async () => { seen.push("first in"); await delay(30); seen.push("first out"); }),
+        (async () => { await delay(5); await gate.withTally(URL_, "second", async () => { seen.push("second in"); }); })(),
+      ]);
+    } catch (e) { err = (e as Error).message; }
+    loud();
+    ok("two concurrent gate callers queue in order; the second is not mistaken for a nested call", !err && seen.join() === "first in,first out,second in", err || seen.join());
+    quiet();
+
+    // a stretch that throws lets go and the waiting background request is released
+    const bgWaiting = (async () => { await delay(5); return busy.runAsBackground(() => tally.tallyPost(URL_, counters.countersRequest(COMPANY), 5_000, true)); })();
+    let thrown = "";
+    try { await gate.withTallyHold(URL_, "boom", async () => { await delay(30); throw new Error("simulated: connection reset"); }); } catch (e) { thrown = (e as Error).message; }
+    const bgDone = await bgWaiting.then(() => "ran", (e) => `failed: ${(e as Error).message}`);
+    loud();
+    ok("a stretch that throws gives the error back, lets go, and the background request that waited then runs", thrown === "simulated: connection reset" && !busy.isPushHeld() && bgDone === "ran", `${thrown} / ${bgDone}`);
+    quiet();
+
+    // two pushes never overlap
+    fresh();
+    const pa = safe.safePush(URL_, COMPANY, payload("A")), pb = safe.safePush(URL_, COMPANY, payload("B"));
+    const [ra, rb] = await Promise.all([pa, pb]);
+    const pushes = hits.filter((h) => h.kind === "push").sort((x, y) => x.s - y.s);
+    const overlap = pushes.some((h, i) => i > 0 && h.s < pushes[i - 1].e);
+    loud();
+    ok("two pushes at once both land and never overlap on the wire", ra.ok && rb.ok && !overlap, `${ra.ok} ${rb.ok} overlap=${overlap} ${[...ra.errors, ...rb.errors, ...ra.differences].join("|")}`);
+    quiet();
+  }
+
+  // ═══ 2. Red first: the old behaviour ════════════════════════════════════════════
+  loud(); section("2. RED FIRST: THE OLD PER-STEP GATE LETS A BACKGROUND REQUEST IN BETWEEN");
+  quiet();
+  {
+    fresh();
+    // what safePush used to be: each step its own gate call, the stretch between them open
+    const oldPush = async () => {
+      await gate.withTally(URL_, "push", () => tally.tallyPost(URL_, `<ENVELOPE><HEADER><TALLYREQUEST>Import</TALLYREQUEST></HEADER><BODY><DATA><TALLYMESSAGE><SVCURRENTCOMPANY>${COMPANY}</SVCURRENTCOMPANY></TALLYMESSAGE></DATA></BODY></ENVELOPE>`.replace("<TALLYMESSAGE><SVCURRENTCOMPANY>", "<TALLYMESSAGE>").replace("</SVCURRENTCOMPANY></TALLYMESSAGE>", "</TALLYMESSAGE>").replace("<BODY>", `<BODY><DESC><STATICVARIABLES><SVCURRENTCOMPANY>${COMPANY}</SVCURRENTCOMPANY></STATICVARIABLES></DESC>`), 5_000, true).catch(() => ""));
+      await delay(3);   // parse the reply
+      await gate.withTally(URL_, "verify", () => tally.tallyPost(URL_, counters.countersRequest(COMPANY).replace("MkAlterId", "MkVerify"), 5_000, true).catch(() => ""));
+    };
+    const p = oldPush();
+    await delay(20);
+    const poll = tally.tallyPost(URL_, counters.countersRequest(COMPANY), 5_000, true);   // an ordinary reader: nothing makes it wait
+    await Promise.all([p, poll]);
+    const imp = hits.find((h) => h.id === "IMPORT");
+    const ver = hits.find((h) => h.id === "MkVerify");
+    const bg = hits.find((h) => h.id === "MkAlterId");
+    loud();
+    ok("the harness can see it: with per-step gating a counter read lands beside the push's own requests", !!imp && !!ver && !!bg && bg.s < ver.e && bg.e > imp.s, JSON.stringify(hits.map((h) => [h.id, h.s % 10000, h.e % 10000])));
+    quiet();
+  }
+
+  // ═══ 3. A real safePush against the simulated Tally ═════════════════════════════
+  loud(); section("3. A REAL safePush: ONE HELD STRETCH, MASTERS TO READ-BACK");
+  quiet();
+  {
+    // 3a: background requests issued during the push
+    fresh();
+    const polls: Promise<unknown>[] = [];
+    const pushP = safe.safePush(URL_, COMPANY, payload("C"));
+    const errs: string[] = [];
+    for (const at of [15, 60, 110, 160, 230, 320, 420, 520]) polls.push((async () => { await delay(at); try { await bgCounter(); } catch (e) { errs.push((e as Error).message); } })());
+    polls.push((async () => { await delay(70); try { await busy.runAsBackground(() => new detMod.ChangeDetector().mastersChangedSince(URL_, COMPANY, { masterId: 5, transactionId: 5, fetchedAt: "" })); } catch (e) { errs.push((e as Error).message); } })());
+    const res = await pushP;
+    await Promise.all(polls);
+    const sp = pushSpan()!;
+    const bgs = hits.filter((h) => h.kind === "bg");
+    loud();
+    ok("the push lands and reads back clean", res.ok && res.stage === "done", `${res.stage} ${[...res.errors, ...res.differences].join("|")}`);
+    ok("it asked Tally for its Agst Ref bills, the import and the read-back, in that order", hits.filter((h) => h.kind === "push").map((h) => h.id).join() === "MkBills,IMPORT,MkVerify", hits.map((h) => h.id).join());
+    ok("no background request overlaps the push or falls between its own requests, settle pauses included", bgInside().length === 0, JSON.stringify(bgInside().map((h) => [h.id, h.s - sp.s, h.e - sp.s])));
+    ok("every background request issued during the push waited and then ran (none failed)", errs.length === 0 && bgs.length >= 9 && bgs.every((h) => h.s >= sp.e), `errs=${errs.join("|")} bgs=${bgs.length}`);
+    quiet();
+
+    // 3b: one already on the wire when the push is asked for
+    fresh();
+    slow.counter = 120;
+    const early = bgCounter();
+    await delay(25);   // the counter read is now on the wire (8 + 120 ms)
+    const onWire = busy.backgroundInFlight();
+    const res2 = await safe.safePush(URL_, COMPANY, payload("D"));
+    await early;
+    const firstPush = hits.filter((h) => h.kind === "push").sort((x, y) => x.s - y.s)[0];
+    const theBg = hits.find((h) => h.id === "MkAlterId")!;
+    loud();
+    ok("a background request already on the wire when the push is asked for finishes first; the push's first request starts after it ends", res2.ok && onWire === 1 && firstPush.s >= theBg.e, `onWire=${onWire} push ${firstPush.s - theBg.s} vs bg end ${theBg.e - theBg.s}`);
+    ok("nothing is left counted as on the wire", busy.backgroundInFlight() === 0);
+    quiet();
+
+    // 3c: a poll every 5 ms for the whole push
+    fresh();
+    let stop = false;
+    const spam = (async () => { while (!stop) { try { await bgCounter(); } catch { /* counted below */ } await delay(5); } })();
+    const res3 = await safe.safePush(URL_, COMPANY, payload("E"));
+    stop = true; await spam;
+    const sp3 = pushSpan()!;
+    const inside = bgInside();
+    const during = hits.filter((h) => h.kind === "bg" && h.s > sp3.s && h.s < sp3.e);
+    loud();
+    ok("a counter poll every 5 ms for the whole push: still none inside it", res3.ok && inside.length === 0 && hits.some((h) => h.kind === "bg"), `${inside.length} inside; push ${sp3.e - sp3.s} ms`);
+    ok("and the poll was held, not dropped: nothing started during the stretch", during.length === 0, `${during.length}`);
+    quiet();
+  }
+
+  // ═══ 4. Every kind of background reader ═════════════════════════════════════════
+  loud(); section("4. EACH BACKGROUND READER GIVES WAY TO A PUSH");
+  quiet();
+  {
+    // 4a: the change watcher, its own read, busy flag OFF so only the request-level wait is proved
+    fresh();
+    const reads: number[] = [];
+    const w = new cw.ChangeWatcher({
+      read: async () => { reads.push(Date.now()); return counters.readCounters(URL_, COMPANY, 5_000); },
+      expectName: () => COMPANY, nudge: () => {}, busy: () => false, active: () => true,
+    }, { ...cw.watcherOptions({}), pollMs: 10, debounceMs: 20, capMs: 60, backoffMaxMs: 50, busyRetryMs: 10, fallbackMs: 200 });
+    w.start();
+    await delay(60);                         // a baseline and a few polls
+    hits = hits.filter(() => false);
+    const res = await safe.safePush(URL_, COMPANY, payload("F"));
+    await delay(80);
+    const sp = pushSpan()!;
+    const polledAfter = hits.filter((h) => h.kind === "bg" && h.s >= sp.e).length;
+    w.stop();
+    loud();
+    ok("the change watcher's counter reads: none inside the push, they resume after it", res.ok && bgInside().length === 0 && polledAfter > 0, `${bgInside().length} inside, ${polledAfter} after`);
+    ok("and a read that waited is not a failure: no failed read, no fall back, still healthy", w.status.fails === 0 && w.status.fallbacks === 0 && w.status.slowReads === 0 && w.status.lastError === null, `fails ${w.status.fails} err ${w.status.lastError}`);
+    quiet();
+
+    // 4b: the watcher with the flag wired as index.ts wires it: it skips instead of waiting
+    fresh();
+    const w2 = new cw.ChangeWatcher({
+      read: () => counters.readCounters(URL_, COMPANY, 5_000), expectName: () => COMPANY, nudge: () => {}, busy: () => busy.isPushHeld(), active: () => true,
+    }, { ...cw.watcherOptions({}), pollMs: 10, debounceMs: 20, capMs: 60, backoffMaxMs: 50, busyRetryMs: 10, fallbackMs: 200 });
+    w2.start(); await delay(40);
+    const skippedBefore = w2.status.skipped.busy;
+    const res4 = await safe.safePush(URL_, COMPANY, payload("G"));
+    w2.stop();
+    loud();
+    ok("wired to isPushHeld() (as index.ts does), the watcher sends no read at all during the push and counts it as busy", res4.ok && bgInside().length === 0 && w2.status.skipped.busy > skippedBefore, `skipped ${skippedBefore} -> ${w2.status.skipped.busy}`);
+    quiet();
+
+    // 4c: the old mirror (real RealtimeSync + ChangeDetector). A tick under way when the push comes, then one nudged during it.
+    fresh();
+    const orch = { syncMastersOnly: async () => ({ success: true }), syncChangedVouchers: async () => ({ tallymessage: [] }) } as never;
+    const rt = new rtMod.RealtimeSync(URL_, orch, null, { tickMs: 3_600_000 });
+    await rt.start();
+    rt.setWatched(true);
+    hits = [];
+    const tickRun = (rt as any).tick() as Promise<void>;       // masters poll (2 requests), then a voucher scan (3)
+    rt.nudge("vouchers");                                       // (a tick is in flight: this one is coalesced)
+    await delay(12);
+    const onWire4 = hits.filter((h) => h.kind === "bg" && h.e === 0).length;
+    const res5 = await safe.safePush(URL_, COMPANY, payload("H"));
+    await tickRun;
+    const sp5 = pushSpan()!;
+    loud();
+    ok("the old mirror: a tick under way when the push is asked for had requests on the wire (the test is meaningful)", onWire4 > 0, `${onWire4}`);
+    ok("the old mirror's polls: none overlaps the push or falls between its requests", res5.ok && bgInside().length === 0, JSON.stringify(bgInside().map((h) => [h.id, h.s - sp5.s])));
+    quiet();
+    // a tick that STARTS during a push stands down at once (no request sent, counted as busy) and comes back by itself
+    fresh();
+    const skipped0 = rt.getStatus().skipped.busy;
+    const pushing = safe.safePush(URL_, COMPANY, payload("I"));
+    await delay(30);
+    await (rt as any).tick();
+    const sentDuring = hits.filter((h) => h.kind === "bg").length;
+    await pushing;
+    loud();
+    ok("a tick that starts during a push sends nothing and counts as busy", sentDuring === 0 && rt.getStatus().skipped.busy === skipped0 + 1, `sent ${sentDuring}, skipped ${skipped0} -> ${rt.getStatus().skipped.busy}`);
+    quiet();
+    rt.stop();
+
+    // 4d: a pass of the ERP mirror loop: its request waits for the push
+    fresh();
+    const runners = {
+      mirror: async () => { await tally.tallyPost(URL_, counters.countersRequest(COMPANY), 5_000, true); return { state: "swapped", error: null }; },
+      check: async () => ({ state: "ok", error: null }), repull: async () => null, accepted: async () => [],
+    } as never;
+    const store = { acceptedRuns: async () => [], lastFullRun: async () => ({ finished_at: new Date(Date.now() - 3600_000).toISOString() }) } as never;
+    const plan = { hasMark: async () => true, fullDue: async () => false, lastCheckAt: async () => new Date(Date.now() - 3600_000), queuedRepulls: async () => 0 } as never;
+    const loop = new pr.PrimaryMirrorLoop({ store, tally: {} as never, plan, tickMs: 300_000, log: () => {}, runners, queueBusy: () => false });
+    const pushing2 = safe.safePush(URL_, COMPANY, payload("J"));
+    await delay(20);
+    const passP = loop.tick();
+    const [res6, rep] = await Promise.all([pushing2, passP]);
+    const sp6 = pushSpan()!;
+    const loopHit = hits.find((h) => h.id === "MkAlterId");
+    loud();
+    ok("the ERP mirror loop's pass: its Tally request waits for the push and then runs (the pass succeeds)", res6.ok && !!loopHit && loopHit.s >= sp6.e && rep.did.length > 0 && rep.did[0].state === "swapped", `${rep.did.map((d) => d.state).join()} bg at +${loopHit ? loopHit.s - sp6.e : "none"} ms after the push`);
+    quiet();
+
+    // 4e: the status check's counter read, and a pull-sync route's work (runAsBackground around the route's next())
+    fresh();
+    const pushing3 = safe.safePush(URL_, COMPANY, payload("K"));
+    await delay(20);
+    const aid = statusRoutine.readAlterId(URL_, COMPANY);                    // not marked background on its own
+    const viaStatus = busy.runAsBackground(() => statusRoutine.readAlterId(URL_, COMPANY));   // how runStatusCheck calls it
+    const route = busy.runAsBackground(async () => { await delay(1); await tally.tallyPost(URL_, counters.countersRequest(COMPANY), 5_000, true); });
+    const [res7] = await Promise.all([pushing3, aid, viaStatus, route]);
+    const sp7 = pushSpan()!;
+    const bg7 = hits.filter((h) => h.kind === "bg").sort((a, b) => a.s - b.s);
+    loud();
+    ok("a status-check counter read (background) and a pull-sync route's request both wait; only the unmarked read goes straight in", res7.ok && bg7.length === 3 && bg7.filter((h) => h.s >= sp7.e).length === 2 && bg7.filter((h) => h.s < sp7.s || h.s < sp7.e).length >= 1, bg7.map((h) => h.s - sp7.s).join());
+    quiet();
+    const src = (f: string) => readFileSync(join(here, "..", "src", f), "utf8");
+    loud();
+    ok("runStatusCheck, a pull-sync route's next(), the old mirror's tick and start, and the ERP mirror loop's tick are all wrapped as background work", /export function runStatusCheck[\s\S]{0,200}runAsBackground/.test(src("services/statusRoutine.ts")) && /runAsBackground\(\(\) => next\(\)\)/.test(src("index.ts")) && /runAsBackground\(\(\) => this\.tickNow\(\)\)/.test(src("services/realtimeSync.ts")) && /runAsBackground\(\(\) => this\.begin\(\)\)/.test(src("services/realtimeSync.ts")) && /runAsBackground\(\(\) => this\.tickNow\(\)\)/.test(src("services/primaryRunner.ts")));
+    ok("the change watcher marks its read as background itself, and index.ts's busy flag includes the push hold", /runAsBackground\(\(\) => this\.deps\.read\(\)\)/.test(src("services/changeWatcher.ts")) && /busy: \(\) => isTallyBusy\(\) \|\| isPushHeld\(\)/.test(src("index.ts")));
+    ok("safePush takes the hold around its whole body (and the retry recursion re-enters it)", /return withTallyHold\(/.test(src("services/safePush.ts")) && /safePushHeld/.test(src("services/safePush.ts")));
+    quiet();
+  }
+
+  // ═══ 5. No push: nothing is slowed ══════════════════════════════════════════════
+  loud(); section("5. WITH NO PUSH IN FLIGHT BACKGROUND REQUESTS ARE NOT HELD");
+  quiet();
+  {
+    fresh();
+    const t0 = Date.now();
+    await Promise.all([bgCounter(), bgCounter(), bgCounter(), bgCounter()]);
+    const took = Date.now() - t0;
+    const sorted = hits.filter((h) => h.id === "MkAlterId").sort((a, b) => a.s - b.s);
+    loud();
+    ok("four background reads with no push run together, not one after another", took < 4 * 8 + 80 && sorted[3].s - sorted[0].s < 30, `${took} ms`);
+    ok("no hold, nothing on the wire afterwards", !busy.isPushHeld() && busy.backgroundInFlight() === 0);
+    quiet();
+  }
+
+  tallyMock.uninstallMock();
+  loud();
+  say(`\n  ${pass} passed, ${fail} failed\n`);
+  process.exit(fail === 0 ? 0 : 1);
+}
+
+main().catch((e) => { loud(); console.error(e); process.exit(1); });

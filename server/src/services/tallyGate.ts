@@ -18,7 +18,7 @@
  *     health probe actually succeeds — never on a timer, never optimistically.
  */
 import { tallyPost, HEALTH_XML } from "../tally.js";
-import { isTallyBusy } from "./tallyBusy.js";
+import { isTallyBusy, tallyCtx, runWithTallyCtx, acquirePushHold, releasePushHold } from "./tallyBusy.js";
 import { primaryModeOn, PinRefused } from "./primaryMode.js";
 
 export type GateState = "closed" | "open" | "probing";
@@ -98,11 +98,33 @@ export async function probe(tallyUrl: string, timeoutMs = 10_000): Promise<boole
  * possible transport failure and counts toward opening the circuit; a rejection
  * Tally *answered* (a rejected voucher) should be returned normally by `fn`, not
  * thrown, so it does not look like the port died.
+ *
+ * Inside a held stretch (`withTallyHold`, taken by `safePush` around a whole push) the gate is already ours: a `withTally` call made by that
+ * same push runs at once, with the same failure counting, instead of queueing behind itself.
  */
-/** The label of the call currently executing, or null. See the nesting note. */
-let inside: string | null = null;
-
 export async function withTally<T>(tallyUrl: string, label: string, fn: () => Promise<T>): Promise<T> {
+  const ctx = tallyCtx();
+  /* NESTING THIS DEADLOCKS, so say so instead of hanging.
+     Calls are serialised through `chain`: the outer call holds it until `fn` resolves, so a `withTally` INSIDE `fn` queues behind a link that
+     can never advance, and the request simply stops. That is exactly what two new routes did by wrapping `safePush`, which already goes
+     through this gate itself. The mark travels with the async flow (AsyncLocalStorage), so it tells a nested call from a merely concurrent one
+     from another flow (the old process-wide flag also threw on a concurrent caller). */
+  if (ctx?.gate) {
+    throw new Error(
+      `withTally("${label}") was called inside withTally("${ctx.gate}"). ` +
+      `Nesting deadlocks — the inner call queues behind the outer, which cannot finish. ` +
+      `safePush and pushBankPlan already go through the gate; call them directly.`,
+    );
+  }
+  if (ctx?.hold) {
+    // The held stretch already owns the chain. An open circuit gets the same one recovery chance, then the same refusal, as a queued call.
+    if (state === "open") {
+      await maybeRecover(tallyUrl);
+      if (state === "open") throw new TallyUnavailableError(lastFailure?.reason ?? "a previous request failed");
+    }
+    return runCounted(label, fn);
+  }
+
   if (state === "open") {
     // Give recovery a chance before refusing. Until this existed the circuit
     // was a one-way door: `withTally` was the only thing that ever OPENED it,
@@ -117,57 +139,71 @@ export async function withTally<T>(tallyUrl: string, label: string, fn: () => Pr
     }
   }
 
-  /* NESTING THIS DEADLOCKS, so say so instead of hanging.
-     Calls are serialised through `chain`: the outer call holds it until `fn`
-     resolves, so a `withTally` INSIDE `fn` queues behind a link that can never
-     advance, and the request simply stops — no error, no timeout until the
-     client gives up. That is exactly what two new routes did by wrapping
-     `safePush`, which already goes through this gate itself.
-     Single-threaded, and `fn` runs exclusively, so a flag is enough to tell a
-     nested call from a merely concurrent one. */
-  if (inside) {
-    throw new Error(
-      `withTally("${label}") was called inside withTally("${inside}"). ` +
-      `Nesting deadlocks — the inner call queues behind the outer, which cannot finish. ` +
-      `safePush and pushBankPlan already go through the gate; call them directly.`,
-    );
-  }
-
-  const run = chain.then(async () => {
+  const run = chain.then(() => {
     // Re-check inside the queue: the request ahead of us may have broken it.
     if (state === "open") throw new TallyUnavailableError(lastFailure?.reason ?? "a previous request failed");
-    inside = label;
-    try {
-      const out = await fn();
-      consecutiveFailures = 0;
-      return out;
-    } catch (e) {
-      /* D-M.256 item 4: a company-pin refusal means NOTHING was sent. It is no evidence about the port and never counts towards the breaker. */
-      if (e instanceof PinRefused) throw e;
-      // TALLY-6: a failure while a pull is running is "busy", not breaker evidence.
-      // The pull marks tallyBusy for exactly as long as it holds the port, so this
-      // is checked at the moment of failure, not at the start of the push.
-      // D-M.256 item 5: in the primary mode a pull can never overlap a write (tallyLane.ts), so a failure is real evidence and is never excused as "busy".
-      if (isTallyBusy() && !primaryModeOn() && !(e instanceof TallyUnavailableError)) {
-        throw e instanceof TallyBusyError ? e : new TallyBusyError((e as Error).message);
-      }
-      consecutiveFailures++;
-      lastFailure = { at: Date.now(), reason: (e as Error).message };
-      if (consecutiveFailures >= BREAK_AFTER) {
-        state = "open";
-        console.error(`[tallyGate] circuit OPEN after ${consecutiveFailures} failures — refusing further writes until a probe succeeds. Last: ${label}: ${(e as Error).message}`);
-      }
-      throw e;
-    } finally {
-      inside = null;
-      if (SETTLE_MS > 0) await new Promise(r => setTimeout(r, SETTLE_MS));
-    }
+    return runCounted(label, fn);
   });
 
   // Keep the chain alive regardless of this call's outcome, so one failure does
   // not wedge every later caller behind a rejected promise.
   chain = run.then(() => undefined, () => undefined);
   return run;
+}
+
+/**
+ * Hold Tally for a WHOLE stretch of work: a push with its masters read, its import, its read-back and any number list (dummy run, 1-Dec-2026:
+ * background reads went out between the push's own requests). Queues on the same chain as `withTally`, so it waits its turn behind other work
+ * and everything else waits behind it. It then waits for the background requests already on the wire to finish (tallyBusy.ts), and while it
+ * holds, background requests wait. The `withTally` calls the stretch makes itself run straight through. Called again from inside a stretch
+ * (a renumbered retry, a bank plan's pushes), it simply runs `fn`: the gate is already held.
+ */
+export async function withTallyHold<T>(tallyUrl: string, label: string, fn: () => Promise<T>): Promise<T> {
+  const ctx = tallyCtx();
+  if (ctx?.hold) return fn();
+  if (ctx?.gate) {
+    throw new Error(`withTallyHold("${label}") was called inside withTally("${ctx.gate}"). Nesting deadlocks: the hold queues behind the call that is running it.`);
+  }
+  // No circuit check here: the steps inside (`withTally`) refuse when the circuit is open, so a push the guard would refuse anyway still says so.
+  const run = chain.then(async () => {
+    await acquirePushHold(label);
+    try {
+      return await runWithTallyCtx({ hold: true, background: false, gate: null }, fn);
+    } finally {
+      releasePushHold();
+      if (SETTLE_MS > 0) await new Promise(r => setTimeout(r, SETTLE_MS));
+    }
+  });
+  chain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** One counted piece of work: failure bookkeeping, the circuit breaker, and the settle pause. Shared by the queued path and the held stretch. */
+async function runCounted<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    const out = await runWithTallyCtx({ gate: label }, fn);
+    consecutiveFailures = 0;
+    return out;
+  } catch (e) {
+    /* D-M.256 item 4: a company-pin refusal means NOTHING was sent. It is no evidence about the port and never counts towards the breaker. */
+    if (e instanceof PinRefused) throw e;
+    // TALLY-6: a failure while a pull is running is "busy", not breaker evidence.
+    // The pull marks tallyBusy for exactly as long as it holds the port, so this
+    // is checked at the moment of failure, not at the start of the push.
+    // D-M.256 item 5: in the primary mode a pull can never overlap a write (tallyLane.ts), so a failure is real evidence and is never excused as "busy".
+    if (isTallyBusy() && !primaryModeOn() && !(e instanceof TallyUnavailableError)) {
+      throw e instanceof TallyBusyError ? e : new TallyBusyError((e as Error).message);
+    }
+    consecutiveFailures++;
+    lastFailure = { at: Date.now(), reason: (e as Error).message };
+    if (consecutiveFailures >= BREAK_AFTER) {
+      state = "open";
+      console.error(`[tallyGate] circuit OPEN after ${consecutiveFailures} failures — refusing further writes until a probe succeeds. Last: ${label}: ${(e as Error).message}`);
+    }
+    throw e;
+  } finally {
+    if (SETTLE_MS > 0) await new Promise(r => setTimeout(r, SETTLE_MS));
+  }
 }
 
 /**

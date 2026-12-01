@@ -404,6 +404,18 @@ test('P2.7: the push-to-mirror hook passes its offline suite (server/scripts/tes
   }
 });
 
+// ── P2.1 follow-up: a push is one held stretch of Tally; every background reader waits for it ──
+test('P2.1: a push holds Tally for its whole stretch (server/scripts/test-push-hold.ts)', () => {
+  const tsx = join('server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  assert(existsSync(tsx), 'server/node_modules is missing - run: cd server && npm ci');
+  try {
+    execSync(`node "${tsx}" server/scripts/test-push-hold.ts`, { stdio: 'pipe' });
+  } catch (e) {
+    const out = (e.stdout?.toString() ?? '').split(String.fromCharCode(10)).filter((l) => /FAIL|REAL SOCKET|passed,/.test(l)).join(String.fromCharCode(10));
+    throw new Error('push hold suite failed: ' + (out || e.message));
+  }
+});
+
 // ── Results ────────────────────────────────────────────────────────────────
 console.log(`\n${YELLOW}═══════════════════════════════════════${RESET}`);
 console.log(` Results: ${GREEN}${passed} passed${RESET}  ${RED}${failed} failed${RESET}`);

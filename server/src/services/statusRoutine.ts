@@ -57,6 +57,7 @@ function supa(): SupabaseClient | null {
    re-exported here because this file is where it started. */
 export { readCounters, countersRequest, countersFromXml, COUNTER_READ_TIMEOUT_MS, type TallyCounters } from "./tallyCounters.js";
 import { readCounters, countersFromXml } from "./tallyCounters.js";
+import { runAsBackground } from "./tallyBusy.js";
 
 /** Tally's monotonic alteration id — any edit anywhere bumps it. Read from the named company's block when Tally lists several. */
 export async function readAlterId(tallyUrl: string, company: string): Promise<number | null> {
@@ -76,7 +77,15 @@ export function alterIdFromXml(resp: string, company: string): number | null {
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-export async function runStatusCheck(
+/** The status check reads Tally in the background: its requests wait while a push holds Tally (tallyBusy.ts). */
+export function runStatusCheck(
+  tallyUrl: string,
+  opts: { reconcileDays?: number } = {}
+): Promise<StatusReport> {
+  return runAsBackground(() => runStatusCheckNow(tallyUrl, opts));
+}
+
+async function runStatusCheckNow(
   tallyUrl: string,
   opts: { reconcileDays?: number } = {}
 ): Promise<StatusReport> {

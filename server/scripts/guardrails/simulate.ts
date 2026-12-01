@@ -140,7 +140,9 @@ export class SimTally {
    * entry lists are kept whole when their parent is named.
    */
   private verify(xml: string): string {
-    const stamp = /=\s*(\d{8})\s*<\/SYSTEM>/.exec(xml)?.[1] ?? "";
+    /* The day is the number after "= " in the filter; since the type/number filters were added (safePush.vouchersOnDateXml `only`) more conditions follow it,
+       so it is no longer the last thing before </SYSTEM>. The type and number conditions are not applied here: the read-back picks its own voucher. */
+    const stamp = /DayOfDate:\$Date\)\s*=\s*(\d{8})/.exec(xml)?.[1] ?? "";
     const named = new Set([...xml.matchAll(/<NATIVEMETHOD>([^<]+)<\/NATIVEMETHOD>/g)].map((m) => m[1].trim().toUpperCase()));
     const LISTS: Record<string, string> = { ALLLEDGERENTRIES: "ALLLEDGERENTRIES.LIST", LEDGERENTRIES: "LEDGERENTRIES.LIST",
       ALLINVENTORYENTRIES: "ALLINVENTORYENTRIES.LIST", ADDRESS: "ADDRESS.LIST", BASICBUYERADDRESS: "BASICBUYERADDRESS.LIST" };

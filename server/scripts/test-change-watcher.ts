@@ -110,12 +110,12 @@ async function main(): Promise<void> {
 
   // ═══ 2. The watcher alone, with a scripted reader ═══════════════════════════════
   section("2. THE WATCHER ALONE (scripted counter, fake clock)");
-  interface Rig { clock: Clock; w: InstanceType<typeof ChangeWatcher>; s: { v: number; name: string; fail: boolean; noVoucher: boolean; busy: boolean; active: boolean }; nudges: string[]; kicks: number; reads: number; health: boolean[]; logs: string[] }
+  interface Rig { clock: Clock; w: InstanceType<typeof ChangeWatcher>; s: { v: number; name: string; fail: boolean; timeout: boolean; noVoucher: boolean; busy: boolean; active: boolean }; nudges: string[]; kicks: number; reads: number; health: boolean[]; logs: string[] }
   const rig = (): Rig => {
     const clock = new Clock();
-    const r = { clock, s: { v: 100, name: "ZZ TEST CO", fail: false, noVoucher: false, busy: false, active: true }, nudges: [] as string[], kicks: 0, reads: 0, health: [] as boolean[], logs: [] as string[] } as Rig;
+    const r = { clock, s: { v: 100, name: "ZZ TEST CO", fail: false, timeout: false, noVoucher: false, busy: false, active: true }, nudges: [] as string[], kicks: 0, reads: 0, health: [] as boolean[], logs: [] as string[] } as Rig;
     r.w = new ChangeWatcher({
-      read: async () => { r.reads++; if (r.s.fail) throw new Error("connect ECONNREFUSED"); return { vouchers: r.s.noVoucher ? null : r.s.v, name: r.s.name }; },
+      read: async () => { r.reads++; if (r.s.fail) throw new Error("connect ECONNREFUSED"); if (r.s.timeout) throw new Error("Tally timeout: MkAlterId took longer than 30s"); return { vouchers: r.s.noVoucher ? null : r.s.v, name: r.s.name }; },
       expectName: () => "ZZ TEST CO",
       nudge: (side) => { r.nudges.push(side); },
       kickMirror: () => { r.kicks++; },
@@ -229,6 +229,44 @@ async function main(): Promise<void> {
     ok("reads work again: it is healthy again, announced (re-armed)", r.w.status.healthy && r.health.join() === "true,false,true", r.health.join());
     r.w.stop();
     ok("stop(): the mirrors are handed back to their own timers", !r.w.status.healthy && r.health.join() === "true,false,true,false", r.health.join());
+  }
+  {
+    // A DELETE moves the counter too (dummy run, 1-Dec-2026: by 2; a Create or an Alter by 1). The watcher sees it as a move and asks for a scan.
+    const r = rig(); r.w.start();
+    await r.clock.advance(10_000);
+    r.s.v += 2;                                        // a delete
+    await r.clock.advance(12_000);
+    ok("a delete (the counter moves by 2) is a move: exactly one scan asked for, not absorbed", r.nudges.join() === "vouchers" && r.kicks === 1, r.nudges.join());
+    r.s.v += 1;                                        // a create or an alter
+    await r.clock.advance(12_000);
+    ok("a create or an alter (by 1) is one more", r.nudges.length === 2 && r.kicks === 2);
+    r.w.stop();
+  }
+  {
+    // Slow Tally is not broken Tally: reads that time out do not flip the mirrors to blind scans for 15 minutes; real errors still do at 5
+    const r = rig(); r.w.start();
+    await r.clock.advance(10_000);
+    r.s.timeout = true;
+    await r.clock.advance(6 * 60_000);
+    ok("6 minutes of reads that only time out: still healthy, no fall back (Tally is slow, not wrong)", r.w.status.healthy && r.w.status.fallbacks === 0 && r.w.status.slowReads > 0 && r.nudges.length === 0, `${r.w.status.fallbacks} ${r.w.status.slowReads}`);
+    ok("and the first one was logged as slow, once", r.logs.filter((l) => /too slow/.test(l)).length === 1, r.logs.join(" / "));
+    await r.clock.advance(10 * 60_000);
+    ok("after 15 minutes of nothing but timeouts it does fall back (a stuck Tally must not leave the mirrors waiting for ever)", !r.w.status.healthy && r.w.status.fallbacks === 1, `${r.w.status.fallbacks}`);
+    r.s.timeout = false;
+    await r.clock.advance(70_000);
+    ok("a read that answers, however late, is good: healthy again", r.w.status.healthy && r.w.status.fails === 0);
+    r.w.stop();
+  }
+  {
+    // a timeout run that turns into real errors falls back at 5 minutes, counted from the first failure
+    const r = rig(); r.w.start();
+    await r.clock.advance(10_000);
+    r.s.timeout = true;
+    await r.clock.advance(3 * 60_000);
+    r.s.timeout = false; r.s.fail = true;
+    await r.clock.advance(3 * 60_000);
+    ok("timeouts followed by real errors: falls back once 5 minutes have passed since the first failure", !r.w.status.healthy && r.w.status.fallbacks === 1);
+    r.w.stop();
   }
   {
     const r = rig(); r.w.start();
@@ -500,6 +538,25 @@ async function main(): Promise<void> {
     quiet();
     rt.stop(); tallyMock.uninstallMock();
   }
+  {
+    // a delete on the real old mirror: the counter moves, a trigger scan runs, finds no changed voucher, applies nothing and does not fail
+    const clock = new Clock();
+    const tally = mkTally(clock);
+    const { orch, calls } = fakeOrch();
+    const rt = new rtMod.RealtimeSync("http://fake.invalid:9000", orch, null, { tickMs: 30_000, now: clock.now });
+    await rt.start();
+    rt.setWatched(true);
+    await (rt as any).tick();                           // catch-up
+    const trig0 = rt.getStatus().voucherChecksBy.trigger;
+    tally.st.seq += 2; tally.st.vch = tally.st.seq;     // a delete: the counter moves by 2, no voucher is left above the cursor
+    rt.nudge("vouchers");
+    await flush();
+    const st = rt.getStatus();
+    loud();
+    ok("a delete is scanned, not absorbed: one trigger scan ran, it found nothing to apply, and nothing failed", st.voucherChecksBy.trigger === trig0 + 1 && calls.vouchers === 0 && st.lastError === null, `${st.voucherChecksBy.trigger} ${calls.vouchers} ${st.lastError}`);
+    quiet();
+    rt.stop(); tallyMock.uninstallMock();
+  }
   loud();
   const indexSrc = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
   const startFn = /function startChangeWatcher\(\)[\s\S]*?\n\}/.exec(indexSrc)?.[0] ?? "";
@@ -658,7 +715,7 @@ async function main(): Promise<void> {
     const wrong = tc.countersFromXml(`<COMPANY NAME="ZZ B"><ALTVCHID>1</ALTVCHID></COMPANY><COMPANY NAME="ZZ C"><ALTVCHID>2</ALTVCHID></COMPANY>`, "ZZ A");
     ok("several companies and none the named one: null, never another company's", wrong.vouchers === null && wrong.name === null);
     ok("an empty reply: null", tc.countersFromXml("", "ZZ A").vouchers === null);
-    ok("the timeout is 10 s", tc.COUNTER_READ_TIMEOUT_MS === 10_000);
+    ok("the counter read waits up to 30 s (voucher reads take 7 to 24 s on the dummy, 1-Dec-2026; 10 s fired falsely)", tc.COUNTER_READ_TIMEOUT_MS === 30_000);
     const seen: number[] = [];
     tallyMock.installMock(async (_u, _x, t) => { seen.push(t); return `<ENVELOPE><COMPANY NAME="ZZ A"><ALTVCHID>1</ALTVCHID></COMPANY></ENVELOPE>`; });
     quiet();
@@ -666,7 +723,7 @@ async function main(): Promise<void> {
     await statusRoutine.readAlterId("http://fake.invalid:9000", "ZZ A");
     loud();
     tallyMock.uninstallMock();
-    ok("readCounters sends the 10 s timeout; the status check's readAlterId keeps its 30 s", seen[0] === 10_000 && seen[1] === 30_000, seen.join());
+    ok("readCounters sends the 30 s timeout; the status check's readAlterId keeps its own 30 s", seen[0] === 30_000 && seen[1] === 30_000, seen.join());
 
     // quiet logging: 28,800 successful reads a day must not write 28,800 log rows or console lines
     const lines = () => (existsSync(LOG_PATH) ? readFileSync(LOG_PATH, "utf8").split("\n").filter(Boolean).length : 0);

@@ -42,7 +42,7 @@ import { tallyPost } from "../tally.js";
 import { convertCompanies } from "../converters/convert.js";
 import { HEALTH_XML } from "../tally.js";
 import { ChangeDetector } from "./changeDetector.js";
-import { isTallyBusy } from "./tallyBusy.js";
+import { isTallyBusy, isPushHeld, runAsBackground } from "./tallyBusy.js";
 import type { SyncOrchestrator } from "./syncOrchestrator.js";
 import type { SupabaseSync } from "./supabaseSync.js";
 import type { AlterIdSnapshot } from "../types.js";
@@ -188,7 +188,7 @@ export class RealtimeSync {
     if (this.timer || this.starting) return;
     this.starting = true;
     try {
-      await this.begin();
+      await runAsBackground(() => this.begin());
     } finally {
       this.starting = false;
     }
@@ -258,14 +258,17 @@ export class RealtimeSync {
     this.status.running = false;
   }
 
-  private async tick(): Promise<void> {
+  /** One look at Tally. Background work: each of its requests waits while a push holds Tally (tallyBusy.ts), and a push waits for the one on the wire. */
+  private tick(): Promise<void> { return runAsBackground(() => this.tickNow()); }
+
+  private async tickNow(): Promise<void> {
     // Never let two ticks overlap: the port is single-threaded, and a queued
     // second scan would simply make the first one slower.
     if (this.inFlight || !this.company || !this.cursor) return;
 
     // Stand down while a human-facing sync is running. Competing for the port
     // makes that sync slower, and it will move the cursor past our changes anyway.
-    if (isTallyBusy()) {
+    if (isTallyBusy() || isPushHeld()) {
       this.status.skipped.busy++;
       if (this.watched && this.pending.vouchers) this.scheduleKick(KICK_RETRY_MS);   // the scan waits for the flag, not for the 30 s tick
       return;

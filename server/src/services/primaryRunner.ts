@@ -25,6 +25,7 @@ import { agentMachineId, supabaseClient } from "./supabaseClient.js";
 import { tallyCompany } from "../config/company.js";
 import { JOB_BACKOFF_MAX_MS, jobPollMs, withJitter, backoffMs, leaseSecondsFor } from "./jobPoll.js";
 import { tallyPost } from "../tally.js";
+import { runAsBackground } from "./tallyBusy.js";
 import { startQueueWake } from "./queueWake.js";
 import { makeBeatDetails } from "./agentBeat.js";
 import { ReadbackRunner, supabaseReadbackQueue, readbackVoucher, readbackTargetOf, READBACK_TIMEOUT_MS } from "./erpReadback.js";
@@ -449,8 +450,10 @@ export class PrimaryMirrorLoop {
     }
   }
 
-  /** One pass: ask the planner, do each piece of work in order. Never throws. */
-  async tick(): Promise<MirrorTickReport> {
+  /** One pass: ask the planner, do each piece of work in order. Never throws. Background work: each Tally request waits while a push holds Tally (tallyBusy.ts). */
+  tick(): Promise<MirrorTickReport> { return runAsBackground(() => this.tickNow()); }
+
+  private async tickNow(): Promise<MirrorTickReport> {
     const log = this.o.log ?? ((l: string) => console.log(`[primary mirror] ${l}`));
     const now = new Date((this.o.now ?? Date.now)());
     const rep: MirrorTickReport = { skipped: null, planned: [], did: [] };

@@ -43,6 +43,8 @@ export const OFFLINE: string[][] = [
   ["test-agent-beat.ts"],
   // P2.7 (1-Dec-2026): a pushed voucher is written into the mirror at once, from the read-back; PUSH_MIRROR_NOW=off by default. Pure, a loopback stand-in for the port.
   ["test-push-mirror.ts"],
+  // P2.1 dummy-run follow-up (1-Dec-2026): a push is one held stretch of Tally and every background reader waits for it. Pure, simulated Tally.
+  ["test-push-hold.ts"],
 ];
 export const LIVE: string[][] = [
   ["test-push-guard.ts", "--live", "--push"], ["test-edge-cases.ts"], ["test-push-fidelity-sandbox.ts", "--push"],
