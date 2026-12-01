@@ -18,7 +18,7 @@
  *     health probe actually succeeds — never on a timer, never optimistically.
  */
 import { tallyPost, HEALTH_XML } from "../tally.js";
-import { isTallyBusy, tallyCtx, runInHold, runInGate, acquirePushHold, releasePushHold, backgroundInFlight, backgroundStartCount } from "./tallyBusy.js";
+import { isTallyBusy, tallyCtx, runInHold, runInGate, acquirePushHold, runNeutral, releasePushHold, backgroundInFlight, backgroundStartCount } from "./tallyBusy.js";
 import { primaryModeOn, PinRefused } from "./primaryMode.js";
 
 export type GateState = "closed" | "open" | "probing";
@@ -227,7 +227,11 @@ export async function tryRecover(tallyUrl: string): Promise<boolean> {
 
   lastProbeAt = Date.now();
   state = "probing";
-  inFlightProbe = (async () => {
+  /* NO AMBIENT CONTEXT. The probe is shared: whoever asks first starts it and everyone else awaits it. Started from a background route it would have
+     inherited that route's "background" mark and waited for the push hold to end, while the push's own next step (inside the hold) awaited this same
+     probe: each waiting for the other for ever (re-review, 1-Dec-2026). A probe is one small health request on behalf of the gate itself, so it runs
+     neutral: it never waits for a hold, and a push's own probe passes exactly as before. */
+  inFlightProbe = runNeutral(async () => {
     try {
       const alive = await probe(tallyUrl);
       if (alive) {
@@ -240,7 +244,7 @@ export async function tryRecover(tallyUrl: string): Promise<boolean> {
     } finally {
       inFlightProbe = null;
     }
-  })();
+  });
   return inFlightProbe;
 }
 

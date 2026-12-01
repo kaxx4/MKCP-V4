@@ -15,7 +15,7 @@
  *   npx tsx scripts/test-gate-recovery.ts
  */
 import { createServer, type Server } from "node:http";
-import { withTally, gateState, resetGate, TallyUnavailableError, TallyBusyError } from "../src/services/tallyGate.js";
+import { withTally, withTallyHold, gateState, resetGate, TallyUnavailableError, TallyBusyError } from "../src/services/tallyGate.js";
 import { beginTallyWork, endTallyWork, runAsBackground, gateBackgroundRequest } from "../src/services/tallyBusy.js";
 
 const PORT = 19_123;
@@ -36,10 +36,10 @@ function startFakeTally(): Promise<Server> {
 
 const stop = (s: Server) => new Promise<void>((r) => s.close(() => r()));
 
-let failures = 0;
+let failures = 0, passes = 0;
 function check(label: string, ok: boolean, detail = "") {
   console.log(`  ${ok ? "✓" : "✗"} ${label}${detail ? ` — ${detail}` : ""}`);
-  if (!ok) failures++;
+  if (!ok) failures++; else passes++;
 }
 
 /** Run one piece of "work" through the gate, reporting how it ended. */
@@ -58,6 +58,36 @@ const fail = async () => { throw new Error("simulated transport failure"); };
 (async () => {
   resetGate();
   console.log("\nGate recovery\n");
+
+  // ── 0. DEADLOCK (re-review, 1-Dec-2026): a recovery probe started by a background route, while a push holds Tally ──────
+  /* The probe is shared. Started by a background route it used to inherit "background" and wait for the push hold to end, while the push's own next
+     step awaited that same probe: each waiting for the other for ever. A timeout turns a hang into a failed check, so this can never hang CI. */
+  console.log("a probe started by a background route while a push holds Tally");
+  {
+    const up = await startFakeTally();
+    await attempt(fail); await attempt(fail);
+    check("setup: the circuit is open", gateState().state === "open", `state=${gateState().state}`);
+    let go: () => void = () => {};
+    const goP = new Promise<void>((r) => { go = r; });
+    let pushOutcome = "not finished";
+    const push = withTallyHold(URL, "deadlock push", async () => {
+      await goP;                                            // the background route has started its probe by now (the circuit shows "probing")
+      /* A push step that fails while the probe is out puts the circuit back to "open" with the probe still pending; the push's NEXT step then waits
+         for that probe, and the probe (old behaviour) waits for the push to let go. */
+      try { await withTally(URL, "push step that fails", async () => { throw new Error("simulated transport failure"); }); } catch { /* counted by the gate */ }
+      return await withTally(URL, "push step", async () => "step ran");
+    }).then((v) => { pushOutcome = String(v); }, (e) => { pushOutcome = `threw: ${(e as Error).message.slice(0, 60)}`; });
+    await new Promise((r) => setTimeout(r, 60));            // the hold is taken
+    let bgOutcome = "not finished";
+    const bg = runAsBackground(() => withTally(URL, "bg route", async () => "bg ran")).then((v) => { bgOutcome = String(v); }, (e) => { bgOutcome = `threw: ${(e as Error).message.slice(0, 60)}`; });
+    go();
+    const verdict = await Promise.race([Promise.all([push, bg]).then(() => "finished"), new Promise<string>((r) => setTimeout(() => r("HUNG"), 4_000))]);
+    check("no deadlock: the push and the background route both finish (they hung for ever before the fix)", verdict === "finished", `${verdict}; push: ${pushOutcome}; bg: ${bgOutcome}`);
+    check("the push's step ran after the probe found Tally alive", pushOutcome === "step ran", pushOutcome);
+    check("and the circuit is closed again", gateState().state === "closed", `state=${gateState().state}`);
+    await stop(up);
+    resetGate();
+  }
 
   // ── 1. Two consecutive failures open the circuit ─────────────────────────
   console.log("opening the circuit");
@@ -127,6 +157,6 @@ const fail = async () => { throw new Error("simulated transport failure"); };
   check("the same failures with NO pull running still open it", gateState().state === "open", `state=${gateState().state}`);
   resetGate();
 
-  console.log(`\n${failures === 0 ? "PASS" : `FAIL — ${failures} check(s) failed`}\n`);
+  console.log(`\n  ${passes} passed, ${failures} failed  -  ${failures === 0 ? "PASS" : "FAIL"}\n`);
   process.exit(failures === 0 ? 0 : 1);
 })();
