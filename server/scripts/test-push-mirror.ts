@@ -422,6 +422,27 @@ async function main(): Promise<void> {
     const deleted = await push2({ ...p, action: "Delete" } as typeof p & { action?: string });
     ok("a Delete push credits nothing and writes nothing to the mirror (its counter move is for the watcher to scan)", deleted.ok && wired.settled.length === afterCreate && db.calls.length === calls0, `${deleted.errors.join("|")} ${wired.settled.length} ${db.calls.length - calls0}`);
   }
+  {
+    // The push-to-mirror write is fire-and-forget work started INSIDE safePush's held stretch. When it runs on, the stretch is over: it must not
+    // keep the stretch's pass (it would bypass the gate's chain), and a withTally of its own must queue like anyone's.
+    const tb = await import("../src/services/tallyBusy.js");
+    const db = fakeDb(); wire(db);
+    const seenCtx: { hold: boolean; gate: string | null; heldNow: boolean; queued: string }[] = [];
+    pm.setPushMirror({
+      write: async (messages, company) => {
+        await new Promise<void>((r) => setTimeout(r, 450));                 // runs on well after safePush returned and the stretch ended
+        const c = tb.tallyCtx();
+        let queued = "queued";
+        try { await gate.withTally(url2, "late", async () => 1); } catch (e) { queued = (e as Error).message; }
+        seenCtx.push({ hold: !!c?.hold, gate: c?.gate ?? null, heldNow: tb.isPushHeld(), queued });
+        return { ok: true } as never;
+      },
+      mirrors: () => true, nudge: () => () => {}, log: () => {}, timeoutMs: 5000,
+    });
+    const r = await push2(payload());
+    ok("a push whose mirror write runs on after the stretch: the push is good", r.ok && r.stage === "done");
+    ok("the late write sees no hold, no gate step, and nothing held; its own withTally queues without a 'nested' error", seenCtx.length === 1 && !seenCtx[0].hold && seenCtx[0].gate === null && !seenCtx[0].heldNow && seenCtx[0].queued === "queued", JSON.stringify(seenCtx));
+  }
   pm.setPushMirror(null);
   await new Promise<void>((r) => server2.close(() => r()));
 
