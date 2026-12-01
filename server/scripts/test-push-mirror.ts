@@ -71,24 +71,40 @@ class Clock {
   }
 }
 
-/** A recording stand-in for the Supabase client: enough of the builder for SupabaseSync.syncVouchers. */
-function fakeDb(o: { failUpsert?: boolean; failChildren?: boolean; seed?: Record<string, any[]> } = {}) {
+/** A recording stand-in for the Supabase client: enough of the builder for SupabaseSync.syncVouchers, with filters, update, insert-or-ignore and "where alter_id is null". */
+function fakeDb(o: { failUpsert?: boolean; failChildren?: boolean; seed?: Record<string, any[]>; beforeVoucherWrite?: (tables: Record<string, any[]>) => void } = {}) {
   const tables: Record<string, any[]> = JSON.parse(JSON.stringify(o.seed ?? {}));
-  const calls: { table: string; op: string; rows?: any[] }[] = [];
+  const calls: { table: string; op: string; rows?: any[]; ignoreDuplicates?: boolean; isNull?: string[] }[] = [];
   const rpcs: { name: string; args: any }[] = [];
+  let hooked = false;
   const from = (table: string) => {
-    let op = "select"; let rows: any[] | undefined; let upsertFailed = false;
+    let op = "select"; let rows: any[] | undefined; let values: any; let upsertFailed = false; let ignore = false; let selectAfter = false;
+    const eqs: [string, unknown][] = []; const ins: [string, unknown[]][] = []; const nulls: string[] = [];
     const b: any = {
-      select() { return b; }, eq() { return b; }, in() { return b; }, order() { return b; }, range() { return b; }, limit() { return b; }, lt() { return b; },
+      select() { if (op !== "select") selectAfter = true; return b; },
+      eq(c: string, v: unknown) { eqs.push([c, v]); return b; }, in(c: string, v: unknown[]) { ins.push([c, v]); return b; }, is(c: string, _v: null) { nulls.push(c); return b; },
+      order() { return b; }, range() { return b; }, limit() { return b; }, lt() { return b; },
       insert(r: any) { op = "insert"; rows = Array.isArray(r) ? r : [r]; return b; },
-      upsert(r: any) { op = "upsert"; rows = Array.isArray(r) ? r : [r]; if (o.failUpsert) upsertFailed = true; return b; },
-      update() { op = "update"; return b; }, delete() { op = "delete"; return b; },
+      upsert(r: any, opts?: any) { op = "upsert"; rows = Array.isArray(r) ? r : [r]; ignore = !!opts?.ignoreDuplicates; if (o.failUpsert) upsertFailed = true; return b; },
+      update(v: any) { op = "update"; values = v; return b; }, delete() { op = "delete"; return b; },
       then(res: any, rej: any) {
-        calls.push({ table, op, rows });
-        if (op === "select") return Promise.resolve({ data: tables[table] ?? [], error: null }).then(res, rej);
+        calls.push({ table, op, rows, ignoreDuplicates: ignore, isNull: [...nulls] });
+        const matches = (r: any) => eqs.every(([c, v]) => r[c] === v) && ins.every(([c, v]) => v.includes(r[c])) && nulls.every((c) => r[c] == null);
+        if (table === "tally_vouchers" && (op === "upsert" || op === "update") && !hooked && o.beforeVoucherWrite) { hooked = true; o.beforeVoucherWrite(tables); }   // "a scan lands right here"
+        if (op === "select") return Promise.resolve({ data: (tables[table] ?? []).filter(matches), error: null }).then(res, rej);
         if (upsertFailed) return Promise.resolve({ data: null, error: { message: "simulated: upsert refused" } }).then(res, rej);
-        if (op === "upsert" || op === "insert") (tables[table] ??= []).push(...(rows ?? []));
-        return Promise.resolve({ data: null, error: null }).then(res, rej);
+        let out: any[] = [];
+        if (op === "insert") { (tables[table] ??= []).push(...(rows ?? [])); out = rows ?? []; }
+        if (op === "upsert") {
+          for (const r of rows ?? []) {
+            const at = (tables[table] ??= []).findIndex((x) => x.guid === r.guid);
+            if (at >= 0 && ignore) continue;                          // ON CONFLICT DO NOTHING: nothing inserted, nothing returned
+            if (at >= 0) tables[table][at] = { ...tables[table][at], ...r }; else tables[table].push(r);
+            out.push(r);
+          }
+        }
+        if (op === "update") { for (const r of (tables[table] ?? []).filter(matches)) { Object.assign(r, values); out.push(r); } }
+        return Promise.resolve({ data: selectAfter ? out : null, error: null }).then(res, rej);
       },
     };
     return b;
@@ -241,6 +257,50 @@ async function main(): Promise<void> {
   st.drop = [];
   ok("a read-back that DIFFERS from what was sent: reported as before, nothing written", !dp.r.ok && dp.r.stage === "verify" && differs.d.writes.length === 0, `${dp.r.stage} ${differs.d.writes.length}`);
 
+  // ═══ 2b. The queue, a clean exit, the drain ═══════════════════════════════════
+  section("2b  AT MOST 2 WRITES AT ONCE, NO UNHANDLED REJECTION, A SHORT DRAIN");
+  {
+    const gates: (() => void)[] = []; let started = 0, running = 0, peak = 0; const settled: boolean[] = []; let nudged = 0;
+    pm.setPushMirror({
+      write: async () => { started++; running++; peak = Math.max(peak, running); await new Promise<void>((res) => gates.push(res)); running--; },
+      mirrors: () => true, nudge: () => { nudged++; return (okk) => { settled.push(okk); }; }, log: () => {}, timeoutMs: 5000,
+    });
+    quiet();
+    const outs = [1, 2, 3, 4, 5].map((i) => pm.afterReadBack({ company: CO, voucherType: "Receipt", voucherNumber: `ZZTEST-Q/${i}`, readBackBlock: block(`ZZ-GUID-Q${i}`), at: Date.now() }));
+    loud();
+    await flush();
+    ok("five pushes at once: the watcher was nudged for ALL of them straight away (no scan can slip past while they wait)", nudged === 5, String(nudged));
+    ok("...but only 2 writes are on the wire", started === 2 && running === 2, `${started} started`);
+    gates.shift()!(); await flush();
+    ok("one finishes: the next waiting one starts (still never more than 2)", started === 3 && running === 2 && peak === 2, `${started} ${running} ${peak}`);
+    while (gates.length || started < 5) { gates.shift()?.(); await flush(); }
+    const res = await Promise.all(outs);
+    ok("all five land, one at a time at the back; the peak was 2", res.every((x) => x.state === "written") && peak === 2 && settled.length === 5 && settled.every(Boolean), `${res.map((x) => x.state).join()} peak ${peak}`);
+    pm.setPushMirror(null);
+  }
+  {
+    const seen: unknown[] = []; const onRej = (e: unknown) => { seen.push(e); }; process.on("unhandledRejection", onRej);
+    pm.setPushMirror({ write: async () => { throw new Error("simulated: database down"); }, mirrors: () => true, nudge: () => () => { throw new Error("simulated: settle blew up"); }, log: () => { throw new Error("simulated: the log blew up"); }, timeoutMs: 300 });
+    quiet(); void pm.afterReadBack({ company: CO, voucherType: "Receipt", voucherNumber: "ZZTEST-R/1", readBackBlock: block("ZZ-GUID-R1"), at: Date.now() }); loud();
+    await pm.pushMirrorIdle(); await flush(); await new Promise<void>((r) => setTimeout(r, 50));
+    process.off("unhandledRejection", onRej);
+    pm.setPushMirror(null);
+    ok("a write, a settle and a log that all throw: nothing is left as an unhandled rejection (the push path starts it with `void`)", seen.length === 0, String(seen[0]));
+  }
+  {
+    pm.setPushMirror({ write: async () => { await new Promise((r) => setTimeout(r, 400)); }, mirrors: () => true, log: () => {}, timeoutMs: 1000 });
+    quiet(); const pr = pm.afterReadBack({ company: CO, voucherType: "Receipt", voucherNumber: "ZZTEST-D/1", readBackBlock: block("ZZ-GUID-D1"), at: Date.now() }); loud();
+    const t1 = Date.now(); await pm.pushMirrorDrain(5_000);
+    ok("the drain waits for a write on the wire and returns when it is done", (await pr).state === "written" && Date.now() - t1 >= 300 && Date.now() - t1 < 2000, `${Date.now() - t1} ms`);
+    pm.setPushMirror({ write: async () => { await new Promise(() => {}); }, mirrors: () => true, log: () => {}, timeoutMs: 3000 });
+    quiet(); void pm.afterReadBack({ company: CO, voucherType: "Receipt", voucherNumber: "ZZTEST-D/2", readBackBlock: block("ZZ-GUID-D2"), at: Date.now() }); loud();
+    const t2 = Date.now(); await pm.pushMirrorDrain(200);
+    ok("a write that hangs is waited for only up to the cap", Date.now() - t2 >= 150 && Date.now() - t2 < 1500, `${Date.now() - t2} ms`);
+    await pm.pushMirrorIdle(); pm.setPushMirror(null);
+    const t3 = Date.now(); await pm.pushMirrorDrain(5_000);
+    ok("with nothing in flight the drain returns at once", Date.now() - t3 < 100);
+  }
+
   // ═══ 3. No extra request ════════════════════════════════════════════════════════
   section("3  NO EXTRA REQUEST TO TALLY'S PORT");
   const src = readFileSync(join(here, "..", "src", "services", "pushMirror.ts"), "utf8");
@@ -310,7 +370,29 @@ async function main(): Promise<void> {
     const p = payload();
     const db = fakeDb({ seed: { tally_vouchers: [{ guid: guidFor(p), company: CO, alter_id: null, ledger_entries: null, inventory_entries: null }] } }); wire(db);
     const r = await push2(p);
-    ok("a held row with NO AlterID (provisional or un-stamped) is written again", r.ok && db.calls.some((c) => c.op === "upsert" && c.table === "tally_vouchers") && wired.settled.join() === "true");
+    ok("a held row with NO AlterID (provisional or un-stamped) is written again, by an update filtered on alter_id is null", r.ok && db.calls.some((c) => c.op === "update" && c.table === "tally_vouchers" && c.isNull?.includes("alter_id")) && db.tables["tally_vouchers"][0].voucher_number === p.voucherNumber && wired.settled.join() === "true");
+  }
+  {
+    // the scan lands BETWEEN the pre-image read and the push's write, for a voucher the mirror did not hold: the push's insert is ignored
+    const p = payload();
+    const db = fakeDb({ beforeVoucherWrite: (t) => { (t["tally_vouchers"] ??= []).push({ guid: guidFor(p), company: CO, alter_id: 88, ledger_entries: [1, 2, 3], voucher_number: p.voucherNumber }); } }); wire(db);
+    const r = await push2(p);
+    const rows = db.tables["tally_vouchers"] ?? [];
+    ok("a scan landed between the check and the write (new row): the push is good", r.ok && r.stage === "done");
+    ok("the write was an insert-or-ignore, and the scan's row is exactly as the scan left it (AlterID 88, not null)", db.calls.some((c) => c.table === "tally_vouchers" && c.op === "upsert" && c.ignoreDuplicates) && rows.length === 1 && rows[0].alter_id === 88 && rows[0].ledger_entries.length === 3, JSON.stringify(rows));
+    ok("its lines were NOT replaced, and no signal, change line or history came from the push", db.rpcs.length === 0 && (db.tables["mirror_change_signal"] ?? []).length === 0 && (db.tables["erp_tally_change_events"] ?? []).length === 0 && !db.calls.some((c) => c.table === "tally_sync_history"));
+    ok("the watcher is told it did not land", wired.settled.join() === "false", wired.settled.join());
+  }
+  {
+    // the same race for a provisional row (null AlterID): the update is `where alter_id is null`, so a stamped row is untouched
+    const p = payload();
+    const db = fakeDb({ seed: { tally_vouchers: [{ guid: guidFor(p), company: CO, alter_id: null, ledger_entries: null, inventory_entries: null }] },
+      beforeVoucherWrite: (t) => { t["tally_vouchers"][0].alter_id = 99; t["tally_vouchers"][0].ledger_entries = [1, 2, 3]; } }); wire(db);
+    const r = await push2(p);
+    const row = db.tables["tally_vouchers"][0];
+    ok("a scan stamped the provisional row between the check and the write: the push is good", r.ok && r.stage === "done");
+    ok("the update was filtered on alter_id is null, matched nothing, and the scan's row is untouched", db.calls.some((c) => c.table === "tally_vouchers" && c.op === "update" && c.isNull?.includes("alter_id")) && row.alter_id === 99 && row.ledger_entries.length === 3, JSON.stringify(row));
+    ok("no lines, signal or change line from the push; watcher told did not land", db.rpcs.length === 0 && (db.tables["mirror_change_signal"] ?? []).length === 0 && wired.settled.join() === "false");
   }
   {
     // a child-row failure inside syncVouchers does not throw: it must still count as failure
@@ -435,6 +517,19 @@ async function main(): Promise<void> {
     ok("...but ONE real voucher scan is asked for about 3 minutes after the push (the pushed row is provisional)", r.nudges.join() === "vouchers", r.nudges.join());
     await r.clock.advance(600_000);
     ok("...once, not again", r.nudges.length === 1);
+  }
+  {
+    // the follow-up scan counts as a scan asked for, and sets the covered-by-a-scan time
+    const r = rig(); await warm(r);
+    const readBackAt = r.clock.now();
+    const settle = r.w.nudge(readBackAt); r.s.v += 1; settle(true);
+    await r.clock.advance(15_000);
+    ok("(N3) after the absorbed push: one trigger counted, no scan yet", r.w.status.triggers === 1 && r.nudges.length === 0);
+    await r.clock.advance(180_000);
+    ok("(N3) the follow-up scan is counted in status.triggers like any other", r.nudges.join() === "vouchers" && r.w.status.triggers === 2, `${r.nudges.length} ${r.w.status.triggers}`);
+    r.w.nudge(readBackAt)(true);                              // a push whose read-back came before that scan: the scan covered it
+    r.s.v += 1; await r.clock.advance(15_000);
+    ok("(N3) a late credit from before that scan is ignored, so a foreign edit right after is scanned, not absorbed", r.nudges.length === 2 && r.w.status.absorbed === 1, `${r.nudges.length} ${r.w.status.absorbed}`);
   }
   {
     const r = rig(); await warm(r);
