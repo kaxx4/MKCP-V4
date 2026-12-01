@@ -13,7 +13,7 @@ import { SupabaseSync } from "./services/supabaseSync.js";
 import { RealtimeSync } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { setBeatCounterSource } from "./services/agentBeat.js";
-import { pushMirrorOn, setPushMirror } from "./services/pushMirror.js";
+import { pushMirrorOn, setPushMirror, pushMirrorDrain } from "./services/pushMirror.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy } from "./services/tallyBusy.js";
@@ -766,6 +766,11 @@ function startChangeWatcher(): void {
  */
 function startPushMirror(): void {
   if (!pushMirrorOn()) { console.log("[push-mirror] PUSH_MIRROR_NOW is not on: a pushed voucher waits for the next scan, exactly as before"); return; }
+  /* A voucher's mirror write that is already on the wire gets up to 3 s to finish before the process ends (otherwise the scan brings it in). Registered only
+     with the switch on, so with it off nothing about ending the process changes. */
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+    process.once(sig, () => { void pushMirrorDrain(3_000).finally(() => process.exit(sig === "SIGINT" ? 130 : 143)); });
+  }
   setPushMirror({
     write: (messages, company) => supabaseSync.syncVouchers(messages, company, { afterPush: true }),
     mirrors: (company) => supabaseSync.getClient() !== null && watchedCompany() === company,
@@ -781,6 +786,7 @@ function stopChangeWatcher(): void {
   applyWatcherHealth();
 }
 process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is ending */ } });
+
 
 /**
  * D-M.286: the office PC provisions itself (officeProvision.ts) and reports its own preflight (primaryPreflight.ts). Both are OFF on a sandbox and
@@ -1208,8 +1214,9 @@ app.post("/api/realtime/start", async (_req, res) => {
   res.json(realtime.getStatus());
 });
 
-app.post("/api/realtime/stop", (_req, res) => {
+app.post("/api/realtime/stop", async (_req, res) => {
   stopChangeWatcher();
+  await pushMirrorDrain(3_000);              // P2.7: a pushed voucher's write already on the wire gets a moment to finish (returns at once when none)
   realtime.stop();
   res.json(realtime.getStatus());
 });

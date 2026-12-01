@@ -18,6 +18,7 @@
  *
  * ── What it does not do ───────────────────────────────────────────────────
  *  - It sends NOTHING to Tally. The read-back is safePush's own request; this module imports no transport and makes no request.
+ *  - At most `PUSH_MIRROR_MAX_CONCURRENT` (2) writes are on the wire at once; the rest wait their turn (the watcher is nudged at once, before any wait).
  *  - It is not waited for. safePush starts it and returns its answer at once (the watcher is nudged before that, synchronously); a slow database
  *    never slows a batch of pushes. `pushMirrorIdle()` is how a test or a shutdown waits for what is in flight.
  *  - It is insert-only (the write passes `afterPush`): a row a scan already wrote with a real AlterID is never overwritten, and no
@@ -73,6 +74,21 @@ export function setPushMirror(deps: PushMirrorDeps | null): void { installed = d
 const inFlight = new Set<Promise<unknown>>();
 /** Resolves when every mirror write started so far has finished (landed, failed or timed out). Never rejects. */
 export async function pushMirrorIdle(): Promise<void> { while (inFlight.size) await Promise.allSettled([...inFlight]); }
+/** `pushMirrorIdle`, but for at most `capMs` (shutdown, a stopped watcher): whatever is still running after that is left to the next scan. */
+export async function pushMirrorDrain(capMs = 3_000): Promise<void> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([pushMirrorIdle(), new Promise<void>((r) => { t = setTimeout(r, capMs); t.unref?.(); })]);
+  if (t) clearTimeout(t);
+}
+
+/** How many mirror writes may be on the wire at once. A big batch of pushes queues behind these; each still nudges the watcher at once. */
+export const PUSH_MIRROR_MAX_CONCURRENT = 2;
+/** More than this many waiting: the voucher is not written (the scan brings it in) rather than letting a queue grow without end. */
+export const PUSH_MIRROR_MAX_WAITING = 50;
+let active = 0;
+const waiters: (() => void)[] = [];
+const acquire = (): Promise<void> => active < PUSH_MIRROR_MAX_CONCURRENT ? (active++, Promise.resolve()) : new Promise<void>((r) => waiters.push(r));
+const release = (): void => { const w = waiters.shift(); if (w) w(); else active--; };   // a waiting write takes the slot over
 
 export type PushMirrorOutcome =
   | { state: "off" }
@@ -107,7 +123,7 @@ export function afterReadBack(args: { company: string; voucherType: string; vouc
   /* Everything up to the write call runs synchronously, so the watcher has been nudged (and holds its scan) before the caller's next line. */
   const p = run(d, args);
   inFlight.add(p);
-  void p.finally(() => inFlight.delete(p));
+  void p.catch(() => undefined).finally(() => inFlight.delete(p));   // run() never rejects; the catch makes sure no rejection can ever go unhandled here
   return p;
 }
 
@@ -121,10 +137,15 @@ async function run(d: PushMirrorDeps, args: { company: string; voucherType: stri
     const m = pushedMessage(args.readBackBlock);
     if ("problem" in m) { log(`${label}: not written, ${m.problem}; the next scan will bring it in`); return { state: "skipped", why: m.problem }; }
     try { settle = d.nudge?.(args.at) ?? null; } catch (e) { log(`${label}: the watcher could not be told (${(e as Error).message})`); }
-    const write = d.write([m.message], args.company);
-    const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`the write took over ${(d.timeoutMs ?? PUSH_MIRROR_TIMEOUT_MS) / 1000} s`)), d.timeoutMs ?? PUSH_MIRROR_TIMEOUT_MS); (timer as any).unref?.(); });
-    write.catch(() => { /* a write that loses the race is judged by the race below */ });
-    const res = await Promise.race([write, late]);
+    if (waiters.length >= PUSH_MIRROR_MAX_WAITING) throw new Error(`${waiters.length} writes are already waiting`);
+    await acquire();                                    // at most PUSH_MIRROR_MAX_CONCURRENT writes at once; the watcher was nudged above, before any wait
+    let res: Awaited<ReturnType<PushMirrorDeps["write"]>>;
+    try {
+      const write = d.write([m.message], args.company);
+      const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`the write took over ${(d.timeoutMs ?? PUSH_MIRROR_TIMEOUT_MS) / 1000} s`)), d.timeoutMs ?? PUSH_MIRROR_TIMEOUT_MS); (timer as any).unref?.(); });
+      write.catch(() => { /* a write that loses the race is judged by the race below */ });
+      res = await Promise.race([write, late]);
+    } finally { release(); }
     if (res && res.skipped > 0 && res.errors.length === 0) {
       settle?.(false);
       log(`${label}: not written, a scan already holds it`);

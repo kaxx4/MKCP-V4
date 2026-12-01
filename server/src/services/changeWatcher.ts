@@ -339,6 +339,9 @@ export class ChangeWatcher {
         this.rescanTimer = this.set(() => {
           this.rescanTimer = null;
           if (!this.status.running) return;
+          this.status.triggers++;
+          this.lastTriggerAt = this.now();               // a scan asked for now covers every push finished before it, and counts like any other
+          this.own = [];
           this.log(`the pushed row is provisional: one real voucher scan asked for, ${Math.round(this.o.ownRescanMs / 1000)} s after the push`);
           try { this.deps.nudge("vouchers"); } catch (e) { this.log(`nudge failed: ${(e as Error).message}`); }
         }, this.o.ownRescanMs);

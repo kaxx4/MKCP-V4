@@ -414,9 +414,19 @@ export class SupabaseSync {
         changeSummary.unchangedGuids.size > 0
           ? vouchers.filter((v: any) => !changeSummary.unchangedGuids.has(String(v.guid)))
           : vouchers;
-      for (let i = 0; i < vouchersToUpsert.length; i += BATCH_SIZE) {
-        const batch = vouchersToUpsert.slice(i, i + BATCH_SIZE);
-        await this.upsertVoucherBatch(batch);
+      if (meta?.afterPush) {
+        /* P2.7: the header write itself is conditional, so a scan that lands between the pre-image read above and this write is never overwritten
+           (insert-or-ignore for a new row, update-where-alter_id-is-null for a provisional one). Everything after it (the signal, the change list,
+           the lines) is done only for the vouchers whose header write took effect. */
+        const took = await this.writeVouchersAfterPush(vouchersToUpsert, prior!.alterIds);
+        const asked = vouchers.length;
+        vouchers = vouchers.filter((v: any) => took.has(String(v.guid)));
+        if (vouchers.length === 0) return { errors: [], skipped: asked };
+      } else {
+        for (let i = 0; i < vouchersToUpsert.length; i += BATCH_SIZE) {
+          const batch = vouchersToUpsert.slice(i, i + BATCH_SIZE);
+          await this.upsertVoucherBatch(batch);
+        }
       }
 
       /* ── Say WHICH vouchers moved (Phase 4.2) ────────────────────────────
@@ -1202,6 +1212,42 @@ export class SupabaseSync {
    * rest of this process, loudly, and the batch is retried without them. Any
    * other error propagates exactly as before.
    */
+  /**
+   * P2.7: the push's header write, atomic in the database rather than by a read first. A voucher the mirror does not hold is inserted or ignored
+   * (`ON CONFLICT DO NOTHING`: a scan's row that appeared meanwhile stays); a row held with a null AlterID is updated only `where alter_id is null`
+   * (a scan that stamped it meanwhile stays). Returns the GUIDs whose write took effect, read from what the database says it inserted or updated.
+   */
+  private async writeVouchersAfterPush(rows: any[], prior: PriorVersions): Promise<Set<string>> {
+    const took = new Set<string>();
+    if (!this.client) return took;
+    const stripBuyer = (r: any) => { const o = { ...r }; for (const k of Object.keys(o)) if (k.startsWith("buyer_")) delete o[k]; return o; };
+    for (const row of rows) {
+      const guid = String(row.guid);
+      const exists = prior.has(guid);
+      const send = async (r: any) => {
+        const q = this.client!.from("tally_vouchers");
+        return exists
+          ? await q.update(r).eq("company", row.company).eq("guid", guid).is("alter_id", null).select("guid")
+          : await q.upsert(r, { onConflict: "guid", ignoreDuplicates: true }).select("guid");
+      };
+      const run = (r: any) => this.withRetry("write tally_vouchers after a push", async () => {
+        const res = await send(r);
+        if (res.error) throw new Error(`tally_vouchers: ${res.error.message}`);
+        return res.data as unknown[] | null;
+      });
+      let data: unknown[] | null;
+      try {
+        data = await run(this.buyerColumnsMissing ? stripBuyer(row) : row);
+      } catch (e: any) {
+        if (!/buyer_[a-z_]+'? column|column[^.]*buyer_/i.test(String(e?.message ?? ""))) throw e;
+        this.buyerColumnsMissing = true;
+        data = await run(stripBuyer(row));
+      }
+      if (Array.isArray(data) && data.length > 0) took.add(guid);
+    }
+    return took;
+  }
+
   private async upsertVoucherBatch(rows: any[]): Promise<void> {
     const strip = (rs: any[]) => rs.map((r) => {
       const o = { ...r };
