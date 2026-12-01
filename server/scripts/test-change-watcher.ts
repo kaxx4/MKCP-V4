@@ -248,13 +248,14 @@ async function main(): Promise<void> {
     await r.clock.advance(10_000);
     r.s.timeout = true;
     await r.clock.advance(6 * 60_000);
-    ok("6 minutes of reads that only time out: still healthy, no fall back (Tally is slow, not wrong)", r.w.status.healthy && r.w.status.fallbacks === 0 && r.w.status.slowReads > 0 && r.nudges.length === 0, `${r.w.status.fallbacks} ${r.w.status.slowReads}`);
-    ok("and the first one was logged as slow, once", r.logs.filter((l) => /too slow/.test(l)).length === 1, r.logs.join(" / "));
-    await r.clock.advance(10 * 60_000);
-    ok("after 15 minutes of nothing but timeouts it does fall back (a stuck Tally must not leave the mirrors waiting for ever)", !r.w.status.healthy && r.w.status.fallbacks === 1, `${r.w.status.fallbacks}`);
+    ok("6 minutes of reads that only time out: still healthy, no fall back yet (Tally is slow, not wrong)", r.w.status.healthy && r.w.status.fallbacks === 0 && r.w.status.slowReads > 0 && r.nudges.length === 0, `${r.w.status.fallbacks} ${r.w.status.slowReads}`);
+    ok("...but the status says slow from the first timeout (a frozen Tally must be visible within minutes), with when", r.w.status.slow && !!r.w.status.lastSlowAt);
+    ok("the first one was logged as slow, once, and after 2 minutes of only timeouts a warning says slow or frozen, once", r.logs.filter((l) => /too slow/.test(l)).length === 1 && r.logs.filter((l) => /slow or frozen/.test(l)).length === 1, r.logs.join(" / "));
+    await r.clock.advance(3 * 60_000);
+    ok("after 8 minutes of nothing but timeouts it does fall back (a stuck Tally must not leave the mirrors waiting for ever)", !r.w.status.healthy && r.w.status.fallbacks === 1, `${r.w.status.fallbacks}`);
     r.s.timeout = false;
     await r.clock.advance(70_000);
-    ok("a read that answers, however late, is good: healthy again", r.w.status.healthy && r.w.status.fails === 0);
+    ok("a read that answers, however late, is good: healthy again, and no longer slow", r.w.status.healthy && r.w.status.fails === 0 && !r.w.status.slow);
     r.w.stop();
   }
   {

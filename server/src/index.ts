@@ -15,6 +15,8 @@ import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy, isPushHeld, runAsBackground } from "./services/tallyBusy.js";
+/** A pull sync or a push holds Tally: a READ route answers "busy" instead of waiting its turn (push routes still queue). */
+const tallyOccupied = (): boolean => isTallyBusy() || isPushHeld();
 import { startRefreshListener } from "./services/refreshListener.js";
 import { startReportRunner } from "./services/reportRunner.js";
 import { startNightlySync } from "./services/nightlySync.js";
@@ -76,6 +78,10 @@ const authNotice = authStartupNotice(authCfg);
 
 installAgentSecurity(app, authCfg);
 app.use(express.json({ limit: "100mb" }));
+/* Every route handler is background work as far as Tally is concerned (dummy run, 1-Dec-2026): its Tally requests wait while a push holds Tally and
+   a push waits for the one on the wire (tallyBusy.ts). A handler that pushes goes through safePush, which takes the hold itself and keeps its own
+   pass. Classification of every other caller of tallyPost: evidence/P2.1.md, "Who reaches Tally". */
+app.use((_req, _res, next) => { runAsBackground(() => next()); });
 
 // ── Request logging ───────────────────────────────────────────────────────────
 // One line per request, emitted on "finish" so it carries the real status code
@@ -177,7 +183,7 @@ app.get("/api/tally/health", async (_req, res) => {
   // A sync in flight IS proof Tally is reachable. Skip the ping so it doesn't
   // queue behind the sync on Tally's single-threaded port and time out (which
   // would flap the connected indicator and spam errors).
-  if (isTallyBusy()) {
+  if (tallyOccupied()) {
     return res.json({ connected: true, tallyUrl: TALLY, busy: true });
   }
   try {
@@ -773,7 +779,7 @@ process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is en
  * primary mode in this process. The machine key is made here once and never leaves the machine.
  */
 function startOfficeBoot(): void {
-  const readListing = async (): Promise<string> => (await tallyPost(TALLY, HEALTH_XML, 10_000, true)) as string;
+  const readListing = async (): Promise<string> => (await runAsBackground(() => tallyPost(TALLY, HEALTH_XML, 10_000, true))) as string;
   const startReporter = (): void => {
     if (preflightReporter || tallyRole() === "sandbox") return;
     const c = dbClient();
@@ -992,7 +998,7 @@ app.post("/api/bank/plan", async (req, res) => {
 
   // Reading open bills touches Tally's single-threaded port, so it queues
   // behind any sync in flight rather than contending with it.
-  if (isTallyBusy()) return res.status(409).json({ error: "Tally is busy with a sync — try again in a moment" });
+  if (tallyOccupied()) return res.status(409).json({ error: "Tally is busy with a sync — try again in a moment" });
 
   try {
     const masters = await loadMasters(TALLY, company);
@@ -1066,7 +1072,7 @@ app.get("/api/local/vouchers", async (req, res) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return res.status(400).json({ error: "date=YYYY-MM-DD required" });
   }
-  if (isTallyBusy()) return res.status(409).json({ error: "Tally is busy — try again in a moment" });
+  if (tallyOccupied()) return res.status(409).json({ error: "Tally is busy — try again in a moment" });
   try {
     const company = String(req.query.company ?? "")
       || convertCompanies(await tallyPost(TALLY, HEALTH_XML, 10_000))[0]?.name;
@@ -1081,7 +1087,7 @@ app.get("/api/local/vouchers", async (req, res) => {
 /** Ledgers and items, for pickers. Names must match Tally EXACTLY — a
  *  near-miss is dropped silently rather than refused. */
 app.get("/api/local/masters", async (req, res) => {
-  if (isTallyBusy()) return res.status(409).json({ error: "Tally is busy — try again in a moment" });
+  if (tallyOccupied()) return res.status(409).json({ error: "Tally is busy — try again in a moment" });
   try {
     const company = String(req.query.company ?? "")
       || convertCompanies(await tallyPost(TALLY, HEALTH_XML, 10_000))[0]?.name;

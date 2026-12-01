@@ -18,7 +18,7 @@
  *     health probe actually succeeds — never on a timer, never optimistically.
  */
 import { tallyPost, HEALTH_XML } from "../tally.js";
-import { isTallyBusy, tallyCtx, runWithTallyCtx, acquirePushHold, releasePushHold } from "./tallyBusy.js";
+import { isTallyBusy, tallyCtx, runInHold, runInGate, acquirePushHold, releasePushHold, backgroundInFlight, backgroundStartCount } from "./tallyBusy.js";
 import { primaryModeOn, PinRefused } from "./primaryMode.js";
 
 export type GateState = "closed" | "open" | "probing";
@@ -167,9 +167,11 @@ export async function withTallyHold<T>(tallyUrl: string, label: string, fn: () =
   // No circuit check here: the steps inside (`withTally`) refuse when the circuit is open, so a push the guard would refuse anyway still says so.
   const run = chain.then(async () => {
     await acquirePushHold(label);
+    const held = runInHold(async () => fn());
     try {
-      return await runWithTallyCtx({ hold: true, background: false, gate: null }, fn);
+      return await held.out;
     } finally {
+      held.done();                 // work the stretch spawned and left running no longer counts as inside it
       releasePushHold();
       if (SETTLE_MS > 0) await new Promise(r => setTimeout(r, SETTLE_MS));
     }
@@ -180,8 +182,10 @@ export async function withTallyHold<T>(tallyUrl: string, label: string, fn: () =
 
 /** One counted piece of work: failure bookkeeping, the circuit breaker, and the settle pause. Shared by the queued path and the held stretch. */
 async function runCounted<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  const bg0 = backgroundStartCount();
+  const step = runInGate(label, async () => fn());
   try {
-    const out = await runWithTallyCtx({ gate: label }, fn);
+    const out = await step.out;
     consecutiveFailures = 0;
     return out;
   } catch (e) {
@@ -191,7 +195,11 @@ async function runCounted<T>(label: string, fn: () => Promise<T>): Promise<T> {
     // The pull marks tallyBusy for exactly as long as it holds the port, so this
     // is checked at the moment of failure, not at the start of the push.
     // D-M.256 item 5: in the primary mode a pull can never overlap a write (tallyLane.ts), so a failure is real evidence and is never excused as "busy".
-    if (isTallyBusy() && !primaryModeOn() && !(e instanceof TallyUnavailableError)) {
+    /* A pull that merely QUEUED behind a push also sets the busy flag (syncGuard raises it on entry) and would excuse a real crash. So it is "busy"
+       only when a background request was actually on the wire during this step: one in flight when it failed, or one that started meanwhile.
+       Inside a held push none can be (the hold keeps them off the wire), so a failure there always counts. */
+    const bgDuring = backgroundInFlight() > 0 || backgroundStartCount() !== bg0;
+    if (isTallyBusy() && bgDuring && !primaryModeOn() && !(e instanceof TallyUnavailableError)) {
       throw e instanceof TallyBusyError ? e : new TallyBusyError((e as Error).message);
     }
     consecutiveFailures++;
@@ -202,6 +210,7 @@ async function runCounted<T>(label: string, fn: () => Promise<T>): Promise<T> {
     }
     throw e;
   } finally {
+    step.done();
     if (SETTLE_MS > 0) await new Promise(r => setTimeout(r, SETTLE_MS));
   }
 }

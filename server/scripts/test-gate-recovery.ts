@@ -16,7 +16,7 @@
  */
 import { createServer, type Server } from "node:http";
 import { withTally, gateState, resetGate, TallyUnavailableError, TallyBusyError } from "../src/services/tallyGate.js";
-import { beginTallyWork, endTallyWork } from "../src/services/tallyBusy.js";
+import { beginTallyWork, endTallyWork, runAsBackground, gateBackgroundRequest } from "../src/services/tallyBusy.js";
 
 const PORT = 19_123;
 const URL = `http://127.0.0.1:${PORT}`;
@@ -112,8 +112,13 @@ const fail = async () => { throw new Error("simulated transport failure"); };
   // ── 6. TALLY-6: a timeout while a PULL holds the port is not breaker evidence ──
   console.log("\na pull is running");
   beginTallyWork();
+  /* A pull that is "running" means a background request really on the wire (not just the busy flag: a sync merely queued behind a push raises
+     the flag too, and must not excuse a real crash; see test-push-hold.ts). */
+  let releasePull: () => void = () => {};
+  const pullOnWire = runAsBackground(() => gateBackgroundRequest(() => new Promise<void>((r) => { releasePull = r; }), "pull"));
   let busyErr: unknown = null;
   for (let i = 0; i < 3; i++) { try { await withTally(URL, "push during pull", fail); } catch (e) { busyErr = e; } }
+  releasePull(); await pullOnWire;
   endTallyWork();
   check("failures during a pull are reported as BUSY, not as a dead port", busyErr instanceof TallyBusyError, (busyErr as Error)?.message?.slice(0, 60));
   check("three of them do NOT open the circuit", gateState().state === "closed", `state=${gateState().state}`);

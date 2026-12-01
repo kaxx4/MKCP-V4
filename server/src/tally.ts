@@ -180,7 +180,7 @@ function interpretResponse(
 export function tallyPost(tallyUrl: string, xml: string, timeoutMs = 300_000, rawMode = false, signal?: AbortSignal): Promise<any> {
   /* A background reader (watcher, old mirror, scans, pull syncs: tallyBusy.ts `runAsBackground`) waits here while a push holds Tally, and a push
      starts only when none is on the wire. Everything else passes straight through. The wait is outside the request's own timeout. */
-  return gateBackgroundRequest(() => tallyPostGated(tallyUrl, xml, timeoutMs, rawMode, signal));
+  return gateBackgroundRequest(() => tallyPostGated(tallyUrl, xml, timeoutMs, rawMode, signal), (xml.match(/<ID[^>]*>([^<]+)/)?.[1] ?? (isImportRequest(xml) ? "Import" : "request")).trim());
 }
 
 function tallyPostGated(tallyUrl: string, xml: string, timeoutMs: number, rawMode: boolean, signal?: AbortSignal): Promise<any> {

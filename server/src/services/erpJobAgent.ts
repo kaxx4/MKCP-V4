@@ -30,6 +30,7 @@
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { withTallyHold } from "./tallyGate.js";
 import { safePush, vouchersOnDateXml, diffStored, numberTakenError, partyMatchesStored, sameVoucherType, type SafePushResult } from "./safePush.js";
 import { readTag, escapeXml, tdlString, tallyDateInt } from "./xml.js";
 import { testJobRefusal, outcomeOf, type TestOutcome } from "./erpTestQueueAgent.js";
@@ -873,18 +874,20 @@ export function tallySeams(tallyUrl: string, post: (url: string, xml: string, ti
        stores no number on one here (numbering "None"), and an override is
        verified by number only, so it could never be confirmed. */
     push: (company: string, p: VoucherPayload) => safePush(tallyUrl, company, withCounterOverride(p)),
-    find: (company: string, p: VoucherPayload) => findInTally((xml) => post(tallyUrl, xml), company, p),
-    stamp: (company: string, p: VoucherPayload, masterId: string) => alterIdAfterPush((xml, t) => post(tallyUrl, xml, t), company, p, masterId),
+    /* Every Tally read of the queue agent is a held stretch of its own (dummy run, 1-Dec-2026): a watcher read or a mirror poll can never be on the
+       wire beside it. `push` is held by safePush itself. */
+    find: (company: string, p: VoucherPayload) => withTallyHold(tallyUrl, "queue find", () => findInTally((xml) => post(tallyUrl, xml), company, p)),
+    stamp: (company: string, p: VoucherPayload, masterId: string) => withTallyHold(tallyUrl, "queue stamp", () => alterIdAfterPush((xml, t) => post(tallyUrl, xml, t), company, p, masterId)),
     /* Party-keyed types read the party and date too; counter types the numbers only. */
-    taken: (company: string, voucherType: string): Promise<Array<string | TakenVoucher>> => isPartyKeyedType(voucherType)
+    taken: (company: string, voucherType: string): Promise<Array<string | TakenVoucher>> => withTallyHold<Array<string | TakenVoucher>>(tallyUrl, "queue numbers", () => isPartyKeyedType(voucherType)
       ? takenVouchersOrThrow(tallyUrl, company, voucherType, (u, x) => post(u, x))
-      : takenNumbersOrThrow(tallyUrl, company, voucherType, (u, x) => post(u, x)),
+      : takenNumbersOrThrow(tallyUrl, company, voucherType, (u, x) => post(u, x))),
     /* F17: a company other than the agent's own is only sent to when Tally has it open under the recorded GUID. One company-list read. */
-    companyLoaded: async (entry: CompanyYear) => loadedProblem(await post(tallyUrl, HEALTH_XML, 10_000), entry),
+    companyLoaded: async (entry: CompanyYear) => withTallyHold(tallyUrl, "queue company list", async () => loadedProblem(await post(tallyUrl, HEALTH_XML, 10_000), entry)),
     /* D-M.206: the master worker. A fresh read of the masters (never the cache), the writes through masterPusher, and the master's id. */
-    masters: (company: string) => loadMasters(tallyUrl, company, { force: true }),
-    createMaster: (company: string, plan: MasterPlan) => createMasterJob(tallyUrl, company, plan),
-    masterIdOf: (company: string, plan: MasterPlan) => readMasterId(tallyUrl, company, plan.kind === "new_item" ? "StockItem" : "Ledger", plan.kind === "new_item" ? plan.item.name : plan.ledger.name),
+    masters: (company: string) => withTallyHold(tallyUrl, "queue masters", () => loadMasters(tallyUrl, company, { force: true })),
+    createMaster: (company: string, plan: MasterPlan) => withTallyHold(tallyUrl, "queue master write", () => createMasterJob(tallyUrl, company, plan)),
+    masterIdOf: (company: string, plan: MasterPlan) => withTallyHold(tallyUrl, "queue master id", () => readMasterId(tallyUrl, company, plan.kind === "new_item" ? "StockItem" : "Ledger", plan.kind === "new_item" ? plan.item.name : plan.ledger.name)),
   };
 }
 
@@ -917,7 +920,7 @@ export function supabaseErpQueue(c: { rpc: (fn: string, args: Record<string, unk
 export function tallyPinSeam(tallyUrl: string, post: (url: string, xml: string, timeoutMs?: number) => Promise<string>): (company: string) => Promise<PinFailure | null> {
   return async (company: string) => {
     let listing: string;
-    try { listing = await post(tallyUrl, HEALTH_XML, 10_000); }
+    try { listing = await withTallyHold(tallyUrl, "queue pin", () => post(tallyUrl, HEALTH_XML, 10_000)); }
     catch (e) { return { reason: `refused: Tally's company list could not be read (${(e as Error).message.slice(0, 120)}), so the pinned company cannot be checked. Nothing was sent to Tally.`, definite: false }; }
     return primaryPinFailure(company, listing);
   };
