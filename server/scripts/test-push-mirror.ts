@@ -408,6 +408,20 @@ async function main(): Promise<void> {
     ok("a mirror write that is REFUSED by the database: the push is still good", r.ok && r.stage === "done" && r.errors.length === 0);
     ok("no row and no signal came out of it", (db.tables["tally_vouchers"] ?? []).length === 0 && (db.tables["mirror_change_signal"] ?? []).length === 0);
   }
+  {
+    // A DELETE is not a Create (dummy run, 1-Dec-2026: a Create moves the counter by exactly 1, an Alter by 1, a Delete by 2). Only a Create is
+    // ever credited, so a delete, an alter and a cancel push write nothing into the mirror and tell the watcher nothing: their move is scanned.
+    const db = fakeDb(); wire(db);
+    const p = payload();
+    const created = await push2(p);
+    const afterCreate = wired.settled.length;
+    ok("(setup) the Create is credited once", created.ok && afterCreate === 1 && wired.settled.join() === "true", wired.settled.join());
+    const calls0 = db.calls.length;
+    const altered = await push2({ ...p, narration: "ZZ TEST altered" } as typeof p & { action?: string });
+    ok("an Alter push is good but credits nothing and writes nothing to the mirror", altered.ok && wired.settled.length === afterCreate && db.calls.length === calls0, `${wired.settled.length} ${db.calls.length - calls0}`);
+    const deleted = await push2({ ...p, action: "Delete" } as typeof p & { action?: string });
+    ok("a Delete push credits nothing and writes nothing to the mirror (its counter move is for the watcher to scan)", deleted.ok && wired.settled.length === afterCreate && db.calls.length === calls0, `${deleted.errors.join("|")} ${wired.settled.length} ${db.calls.length - calls0}`);
+  }
   pm.setPushMirror(null);
   await new Promise<void>((r) => server2.close(() => r()));
 
@@ -447,6 +461,24 @@ async function main(): Promise<void> {
     const settle = r.w.nudge(); r.s.v += 2; settle(true);
     await r.clock.advance(15_000);
     ok("our push plus a foreign edit in the same burst (two steps, one credit): scanned", r.nudges.join() === "vouchers" && r.w.status.absorbed === 0, r.nudges.join());
+  }
+  {
+    const r = rig(); await warm(r);
+    r.s.v += 2;                                            // a DELETE in Tally: the counter moves by 2, and nothing of ours is credited
+    await r.clock.advance(15_000);
+    ok("a delete (counter +2, no credit) is scanned, never absorbed", r.nudges.join() === "vouchers" && r.w.status.absorbed === 0 && r.kicks === 1, r.nudges.join());
+  }
+  {
+    const r = rig(); await warm(r);
+    const settle = r.w.nudge(); r.s.v += 3; settle(true);   // our Create (+1) and a delete in Tally (+2) in one burst
+    await r.clock.advance(15_000);
+    ok("our Create plus a delete in the same burst (three steps, one credit): scanned, not absorbed", r.nudges.join() === "vouchers" && r.w.status.absorbed === 0, r.nudges.join());
+  }
+  {
+    const r = rig(); await warm(r);
+    const s1 = r.w.nudge(), s2 = r.w.nudge(); r.s.v += 2; s1(true); s2(true);
+    await r.clock.advance(15_000);
+    ok("two of our Creates (two credits, two steps): still absorbed (the +2 of a delete is never mistaken for them, only counted ones are)", r.nudges.length === 0 && r.w.status.absorbed === 1, r.nudges.join());
   }
   {
     const r = rig(); await warm(r);
