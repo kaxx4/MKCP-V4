@@ -166,6 +166,9 @@ export function gstRateRow(
 /** How many pre-image reads (100 GUIDs each) run at once. Four keeps a busy Micro database from seeing a burst while cutting six waits to two. */
 const PRE_IMAGE_PARALLEL = 4;
 
+/** What one `syncVouchers` call did: the problems it met without throwing (a child-row failure, say), and how many vouchers it left alone. Empty errors: all landed. */
+export interface VoucherWriteOutcome { errors: string[]; skipped: number }
+
 export class SupabaseSync {
   private client: SupabaseClient | null;
 
@@ -324,8 +327,13 @@ export class SupabaseSync {
   async syncVouchers(
     messages: any[],
     company: string,
-    meta?: { chunkCount?: number; pruneRange?: { from: string; to: string }; pruneDays?: string[] }
-  ): Promise<void> {
+    meta?: {
+      chunkCount?: number; pruneRange?: { from: string; to: string }; pruneDays?: string[];
+      /** P2.7, the write right after a push (pushMirror.ts). Writes no tally_sync_history row (a "vouchers" success row makes every client's freshness chip look just-synced
+       *  and carries no maxAlterId), and never overwrites a row the mirror already holds with a numeric AlterID (a scan that landed first wins). */
+      afterPush?: boolean;
+    }
+  ): Promise<VoucherWriteOutcome | void> {
     if (!this.client) return;
     // If there are days to prune we must run even with zero pulled vouchers
     // (those days may be empty in Tally now and need their stale rows cleared).
@@ -335,7 +343,7 @@ export class SupabaseSync {
     const errors: string[] = [];
 
     try {
-      const vouchers = messages
+      let vouchers = messages
         .filter((m) => m.metadata?.type === "Voucher")
         .map((m) => this.mapVoucher(m, company))
         .filter(Boolean);
@@ -353,6 +361,16 @@ export class SupabaseSync {
           ? await this.priorVoucherState(company, vouchers.map((v: any) => String(v.guid)))
           : null;
       const priorAlterIds: PriorVersions | null = prior?.alterIds ?? null;
+
+      /* P2.7: insert-only after a push. A row that already holds a numeric AlterID was written by a scan (it landed first, after the push's Tally hold was
+         released) and is complete: it is left alone. A row with a null AlterID is an earlier provisional write or an un-stamped header and may be written
+         again. When the mirror cannot be asked, nothing is written (the scan is the floor). */
+      if (meta?.afterPush) {
+        if (!prior) return { errors: ["the mirror could not be asked whether a scan already holds this voucher, so nothing was written"], skipped: vouchers.length };
+        const held = vouchers.filter((v: any) => typeof prior.alterIds.get(String(v.guid)) === "number");
+        if (held.length === vouchers.length) return { errors: [], skipped: held.length };
+        if (held.length > 0) vouchers = vouchers.filter((v: any) => typeof prior.alterIds.get(String(v.guid)) !== "number");
+      }
 
       /* Same before/after AlterID comparison the mirror signal already needs,
          reused for two things: which GUIDs are safe to skip re-upserting
@@ -555,7 +573,7 @@ export class SupabaseSync {
          whether the AlterID pre-image read succeeded. `maxAlterId` is the
          highest AlterID seen among the vouchers pulled this pass, or null when
          none carried one. Documented in the Table Ownership Matrix vault note. */
-      await this.logSyncHistory(
+      if (!meta?.afterPush) await this.logSyncHistory(
         company,
         "vouchers",
         t0,
@@ -573,10 +591,11 @@ export class SupabaseSync {
         undefined,
         meta?.chunkCount
       );
+      return { errors: [...errors], skipped: 0 };
     } catch (e: any) {
       const msg = `[Supabase] Vouchers sync error: ${e.message}`;
       console.error(msg);
-      await this.logSyncHistory(company, "vouchers", t0, null, [msg], false);
+      if (!meta?.afterPush) await this.logSyncHistory(company, "vouchers", t0, null, [msg], false);
       throw e;
     }
   }

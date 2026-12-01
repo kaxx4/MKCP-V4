@@ -72,8 +72,8 @@ class Clock {
 }
 
 /** A recording stand-in for the Supabase client: enough of the builder for SupabaseSync.syncVouchers. */
-function fakeDb(o: { failUpsert?: boolean } = {}) {
-  const tables: Record<string, any[]> = {};
+function fakeDb(o: { failUpsert?: boolean; failChildren?: boolean; seed?: Record<string, any[]> } = {}) {
+  const tables: Record<string, any[]> = JSON.parse(JSON.stringify(o.seed ?? {}));
   const calls: { table: string; op: string; rows?: any[] }[] = [];
   const rpcs: { name: string; args: any }[] = [];
   const from = (table: string) => {
@@ -93,7 +93,7 @@ function fakeDb(o: { failUpsert?: boolean } = {}) {
     };
     return b;
   };
-  const rpc = async (name: string, args: any) => { rpcs.push({ name, args }); return { data: { ledger: (args.p_ledger ?? []).length, inventory: (args.p_inventory ?? []).length }, error: null }; };
+  const rpc = async (name: string, args: any) => { rpcs.push({ name, args }); if (o.failChildren && name === "replace_voucher_children") return { data: null, error: { message: "simulated: children refused" } }; return { data: { ledger: (args.p_ledger ?? []).length, inventory: (args.p_inventory ?? []).length }, error: null }; };
   return { client: { from, rpc } as any, tables, calls, rpcs };
 }
 
@@ -168,19 +168,19 @@ async function main(): Promise<void> {
 
   let n = 0;
   const payload = () => { n++; const p = fx.receipt(`ZZTEST-PM/${n}`, fx.PARTY_LOCAL, 500 + n); p.remoteId = `MKCP|ZZPM|Receipt|ZZTEST-PM/${n}`; p.narration = "ZZ TEST push mirror"; return p; };
-  const push = async (p: ReturnType<typeof payload>) => {
+  const push = async (p: ReturnType<typeof payload>, o: { wait?: boolean } = {}) => {
     masters.primeMastersForTest(m); gate.resetGate(); tallyMod.resetListingCache();
     const before = requests.length;
     quiet();
-    try { const r = await safe.safePush(url, CO, p); return { r, asked: requests.slice(before) }; } finally { loud(); }
+    try { const r = await safe.safePush(url, CO, p); const returnedAt = Date.now(); if (o.wait !== false) await pm.pushMirrorIdle(); return { r, asked: requests.slice(before), returnedAt }; } finally { loud(); }
   };
   const deps = (o: { failWrite?: boolean; hang?: boolean; mirrors?: boolean } = {}) => {
-    const d = { writes: [] as { messages: any[]; company: string }[], nudges: 0, settled: [] as boolean[], logs: [] as string[] };
+    const d = { writes: [] as { messages: any[]; company: string }[], nudges: 0, ats: [] as number[], settled: [] as boolean[], logs: [] as string[] };
     const dep: import("../src/services/pushMirror.js").PushMirrorDeps = {
       write: async (messages, company) => { d.writes.push({ messages, company }); if (o.failWrite) throw new Error("simulated: database down"); if (o.hang) await new Promise(() => {}); },
       mirrors: () => o.mirrors !== false,
-      nudge: () => { d.nudges++; return (okk) => { d.settled.push(okk); }; },
-      log: (l) => d.logs.push(l), timeoutMs: 300,
+      nudge: (at) => { d.nudges++; d.ats.push(at); return (okk) => { d.settled.push(okk); }; },
+      log: (l) => d.logs.push(l), timeoutMs: o.hang ? 1500 : 300,
     };
     return { d, dep };
   };
@@ -193,6 +193,7 @@ async function main(): Promise<void> {
   ok("the baseline holds a push (Import) and one read-back (MkVerify), and no read of masters", baseline.filter((x) => x === "Import").length === 1 && baseline.filter((x) => x === "MkVerify").length === 1 && !baseline.includes("MkBills"), baseline.join());
 
   const on = deps(); pm.setPushMirror(on.dep);
+  const tStart = Date.now();
   const a = await push(payload());
   ok("switch on: the push is good and says exactly what it said with the switch off", a.r.ok === off.r.ok && a.r.stage === off.r.stage && a.r.errors.length === 0 && a.r.differences.length === 0 && a.r.warnings.join() === off.r.warnings.join());
   ok("ONE voucher was written, once, for this company", on.d.writes.length === 1 && on.d.writes[0].messages.length === 1 && on.d.writes[0].company === CO);
@@ -200,6 +201,7 @@ async function main(): Promise<void> {
   ok("it is the voucher Tally read back: its GUID is the one Tally's reply carried (the payload has none)", msg?.guid === guidOf.get(`MKCP|ZZPM|Receipt|ZZTEST-PM/${n}`) && !!msg?.guid);
   ok("its number, type and amount match; MASTERID is Tally's; AlterID is null", msg?.vouchernumber === `ZZTEST-PM/${n}` && msg?.vouchertypename === "Receipt" && msg?.allledgerentries?.some((e: any) => Math.abs(parseFloat(e.amount)) === 500 + n) && msg?.masterid > 9000 && msg?.alterid === null, JSON.stringify(msg)?.slice(0, 200));
   ok("the watcher was nudged once, and told the write landed", on.d.nudges === 1 && on.d.settled.join() === "true", `${on.d.nudges} ${on.d.settled.join()}`);
+  ok("the watcher got the time of the READ-BACK (not the time the nudge was made): after the push began, no later than the push's return", on.d.ats.length === 1 && on.d.ats[0] >= tStart && on.d.ats[0] <= a.returnedAt, `${on.d.ats[0]} ${tStart} ${a.returnedAt}`);
   ok("NO extra request: the same requests as with the switch off", a.asked.join() === baseline.join(), `${a.asked.join()} vs ${baseline.join()}`);
 
   // a failing write never changes the push
@@ -211,8 +213,12 @@ async function main(): Promise<void> {
 
   const hang = deps({ hang: true }); pm.setPushMirror(hang.dep);
   const t0 = Date.now();
-  const h = await push(payload());
-  ok("a write that HANGS: the push returns after the cap, still good", h.r.ok && Date.now() - t0 < 5_000 && hang.d.logs.some((l) => /took over/.test(l)) && hang.d.settled.join() === "false", `${Date.now() - t0} ms ${hang.d.logs.join(" | ")}`);
+  const h = await push(payload(), { wait: false });
+  const returnedIn = h.returnedAt - t0;
+  ok("a write that HANGS is NOT waited for: the push returns at once (well inside the 1.5 s cap), good, same answer", h.r.ok && h.r.stage === "done" && h.r.errors.length === 0 && returnedIn < 1000 && hang.d.settled.length === 0, `${returnedIn} ms`);
+  ok("...and the watcher was nudged BEFORE the push returned (the scan is held while the write runs)", hang.d.nudges === 1 && hang.d.ats.length === 1);
+  await pm.pushMirrorIdle();
+  ok("after the cap the hung write is logged and the watcher told it did not land", hang.d.logs.some((l) => /took over/.test(l)) && hang.d.settled.join() === "false", hang.d.logs.join(" | "));
 
   const other = deps({ mirrors: false }); pm.setPushMirror(other.dep);
   const o2 = await push(payload());
@@ -256,12 +262,15 @@ async function main(): Promise<void> {
   }); });
   await new Promise<void>((r) => server2.listen(0, "127.0.0.1", r));
   const url2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+  const wired = { settled: [] as boolean[], logs: [] as string[] };
   const wire = (db: ReturnType<typeof fakeDb>) => {
     quiet(); const s = new sbs.SupabaseSync() as any; loud();
-    s.client = db.client;
-    pm.setPushMirror({ write: (messages, company) => s.syncVouchers(messages, company), mirrors: () => true, log: () => {}, timeoutMs: 2000 });
+    s.client = db.client; wired.settled = []; wired.logs = [];
+    pm.setPushMirror({ write: (messages, company) => s.syncVouchers(messages, company, { afterPush: true }), mirrors: () => true,
+      nudge: () => (okk) => { wired.settled.push(okk); }, log: (l) => wired.logs.push(l), timeoutMs: 2000 });
   };
-  const push2 = async (p: ReturnType<typeof payload>) => { masters.primeMastersForTest(m); gate.resetGate(); tallyMod.resetListingCache(); quiet(); try { return await safe.safePush(url2, CO, p); } finally { loud(); } };
+  const push2 = async (p: ReturnType<typeof payload>) => { masters.primeMastersForTest(m); gate.resetGate(); tallyMod.resetListingCache(); quiet(); try { const r = await safe.safePush(url2, CO, p); await pm.pushMirrorIdle(); return r; } finally { loud(); } };
+  const guidFor = (p: ReturnType<typeof payload>) => `ZZTEST-GUID-REAL-${String(p.remoteId).replace(/\W/g, "")}`;
   {
     const db = fakeDb(); wire(db);
     const p = payload();
@@ -278,6 +287,38 @@ async function main(): Promise<void> {
     ok("the signal came AFTER the row was committed", idxRow >= 0 && idxSig > idxRow);
     const ev = db.tables["erp_tally_change_events"] ?? [];
     ok("the change list says it is new", ev.length === 1 && ev[0].op === "new" && ev[0].guid === row?.guid, JSON.stringify(ev));
+    ok("NO tally_sync_history row (it would make every client's freshness chip look just-synced)", !db.calls.some((c) => c.table === "tally_sync_history"), JSON.stringify(db.calls.filter((c) => c.table === "tally_sync_history")));
+    ok("the watcher was told it landed", wired.settled.join() === "true", wired.settled.join());
+    // control: the same call WITHOUT the option still writes its history row (so the option is what suppresses it)
+    const ctl = fakeDb(); quiet(); const s2 = new sbs.SupabaseSync() as any; loud(); s2.client = ctl.client;
+    const ctlBlock = `<VOUCHER REMOTEID="x"><GUID>ZZ-CTL</GUID><DATE>20261101</DATE><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME><VOUCHERNUMBER>ZZCTL/1</VOUCHERNUMBER><PARTYLEDGERNAME>PARTY 042 CYCLE STORES</PARTYLEDGERNAME><ALLLEDGERENTRIES.LIST><LEDGERNAME>Cash</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-1.00</AMOUNT></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>PARTY 042 CYCLE STORES</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>1.00</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>`;
+    quiet(); const cm: any = pm.pushedMessage(ctlBlock); await s2.syncVouchers([cm.message], CO); loud();
+    ok("(control) a normal syncVouchers call does write its history row", ctl.calls.some((c) => c.table === "tally_sync_history" && c.op === "insert"));
+  }
+  {
+    // the scan won the race: a row with a real AlterID is already there
+    const p = payload();
+    const db = fakeDb({ seed: { tally_vouchers: [{ guid: guidFor(p), company: CO, alter_id: 77, ledger_entries: [1, 2], inventory_entries: null, voucher_number: p.voucherNumber }] } }); wire(db);
+    const r = await push2(p);
+    ok("a scan landed first (row held with a numeric AlterID): the push is good", r.ok && r.stage === "done");
+    ok("the push write leaves that row ALONE: no upsert, no children, no signal, no change line, no history", !db.calls.some((c) => c.op === "upsert" && c.table === "tally_vouchers") && db.rpcs.length === 0 && (db.tables["mirror_change_signal"] ?? []).length === 0 && (db.tables["erp_tally_change_events"] ?? []).length === 0 && !db.calls.some((c) => c.table === "tally_sync_history"));
+    ok("the row is exactly as the scan left it", db.tables["tally_vouchers"].length === 1 && db.tables["tally_vouchers"][0].alter_id === 77);
+    ok("the watcher is told it did NOT land (nothing is credited; the scan that wrote it was asked for anyway)", wired.settled.join() === "false" && wired.logs.some((l) => /scan already holds it/.test(l)), wired.logs.join(" | "));
+  }
+  {
+    // an earlier provisional row (null AlterID) may be written again
+    const p = payload();
+    const db = fakeDb({ seed: { tally_vouchers: [{ guid: guidFor(p), company: CO, alter_id: null, ledger_entries: null, inventory_entries: null }] } }); wire(db);
+    const r = await push2(p);
+    ok("a held row with NO AlterID (provisional or un-stamped) is written again", r.ok && db.calls.some((c) => c.op === "upsert" && c.table === "tally_vouchers") && wired.settled.join() === "true");
+  }
+  {
+    // a child-row failure inside syncVouchers does not throw: it must still count as failure
+    const db = fakeDb({ failChildren: true }); wire(db);
+    const r = await push2(payload());
+    ok("the lines could not be written (syncVouchers does not throw for that): the push is still good", r.ok && r.stage === "done" && r.errors.length === 0);
+    ok("...but the write counts as a FAILURE: logged, and the watcher told it did not land (so the scan is not skipped)", wired.settled.join() === "false" && wired.logs.some((l) => /write failed.*children/i.test(l)), wired.logs.join(" | ") + " " + wired.settled.join());
+    ok("...and no history row either", !db.calls.some((c) => c.table === "tally_sync_history"));
   }
   {
     const db = fakeDb({ failUpsert: true }); wire(db);
@@ -380,6 +421,52 @@ async function main(): Promise<void> {
     ok("a watcher that is not running takes no notes and never throws", true);
     await warm(r); r.s.v += 1; await r.clock.advance(15_000);
     ok("(and so scans as always)", r.nudges.join() === "vouchers");
+  }
+
+  {
+    ok("the follow-up scan defaults to 3 minutes", OPTS.ownRescanMs === 180_000);
+    const r = rig(); await warm(r);
+    const settle = r.w.nudge(r.clock.now()); r.s.v += 1; settle(true);
+    await r.clock.advance(15_000);
+    ok("an absorbed move is not scanned now", r.nudges.length === 0 && r.w.status.absorbed === 1);
+    await r.clock.advance(150_000);
+    ok("...and still not 2.5 minutes later", r.nudges.length === 0);
+    await r.clock.advance(60_000);
+    ok("...but ONE real voucher scan is asked for about 3 minutes after the push (the pushed row is provisional)", r.nudges.join() === "vouchers", r.nudges.join());
+    await r.clock.advance(600_000);
+    ok("...once, not again", r.nudges.length === 1);
+  }
+  {
+    const r = rig(); await warm(r);
+    const settle = r.w.nudge(r.clock.now()); r.s.v += 1; settle(true);
+    await r.clock.advance(15_000);
+    r.s.v += 1; await r.clock.advance(15_000);   // someone else edits: a normal scan, which reads the pushed voucher too
+    ok("a scan asked for sooner (a foreign edit) happens as always", r.nudges.length === 1);
+    await r.clock.advance(600_000);
+    ok("...and it covers the provisional row, so the follow-up scan is cancelled (no second one)", r.nudges.length === 1, r.nudges.join());
+  }
+  {
+    const r = rig(); await warm(r);
+    const settle = r.w.nudge(r.clock.now()); r.s.v += 1; settle(true);
+    await r.clock.advance(15_000);
+    r.w.stop();
+    await r.clock.advance(600_000);
+    ok("a stopped watcher asks for no follow-up scan", r.nudges.length === 0);
+  }
+  {
+    // a late nudge, through the real pushMirror path with the read-back time
+    const r = rig(); await warm(r);
+    let release!: () => void; const gateP = new Promise<void>((res) => { release = res; });
+    let seenAt = -1;
+    const readBackAt = r.clock.now();
+    r.s.v += 1; await r.clock.advance(20_000);        // a scan is asked for BEFORE the mirror write even starts
+    pm.setPushMirror({ write: async () => { await gateP; }, mirrors: () => true, nudge: (at) => { seenAt = at; return r.w.nudge(at); }, log: () => {} });
+    quiet(); const pr = pm.afterReadBack({ company: CO, voucherType: "Receipt", voucherNumber: "ZZTEST-LATE/1", readBackBlock: block("ZZ-GUID-LATE"), at: readBackAt });
+    release(); await pr; loud();
+    pm.setPushMirror(null);
+    ok("the watcher was given the read-back time, not the time of the nudge", seenAt === readBackAt, `${seenAt} ${readBackAt}`);
+    r.s.v += 1; await r.clock.advance(15_000);
+    ok("a late nudge after a scan does not linger: a foreign edit right after is SCANNED, not absorbed", r.nudges.length === 2 && r.w.status.absorbed === 0, r.nudges.join());
   }
 
   rmSync(tmp, { recursive: true, force: true });

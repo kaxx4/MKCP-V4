@@ -608,6 +608,7 @@ export async function safePush(
   // ── 4. Read it back ───────────────────────────────────────────────────────
   const book: string = await withTally(tallyUrl, `verify ${payload.voucherNumber ?? ""}`,
     () => tallyPost(tallyUrl, verifyXml, 180_000, true) as Promise<string>);
+  const readBackAt = Date.now();   // P2.7: when Tally's read-back reached us (the watcher compares it with its own scans)
   const vouchers = [...book.matchAll(/<VOUCHER\b[^>]*>[\s\S]*?<\/VOUCHER>/g)].map(m => m[0]);
   // Match on voucher number first. Journal is configured with numbering "None"
   // in this company, so Tally stores no number at all however good the one we
@@ -689,9 +690,10 @@ export async function safePush(
   const differences = [...diffStored(payload, mine), ...diffIdentity(payload, masters, mine)];
   /* P2.7: a Create that Tally created and the read-back matched is written into the old mirror at once, from what Tally returned (never from
      what was sent). OFF unless PUSH_MIRROR_NOW=on installed the writer (pushMirror.ts). It sends nothing to Tally, never throws, and a failed
-     write only logs: the push result below is the same either way. An edit, a cancel or a delete wait for the normal scan. */
+     write only logs: the push result below is the same either way. It is started here and NOT waited for (a slow database must not slow a batch of
+     pushes); the watcher has already been nudged by the time this line returns. An edit, a cancel or a delete wait for the normal scan. */
   if (differences.length === 0 && action === "Create" && !createBecameAlter) {
-    await afterReadBack({ company, voucherType: payload.voucherType, voucherNumber: payload.voucherNumber, readBackBlock: mine });
+    void afterReadBack({ company, voucherType: payload.voucherType, voucherNumber: payload.voucherNumber, readBackBlock: mine, at: readBackAt });
   }
   return {
     ok: differences.length === 0,

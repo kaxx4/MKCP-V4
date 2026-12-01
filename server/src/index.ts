@@ -767,9 +767,9 @@ function startChangeWatcher(): void {
 function startPushMirror(): void {
   if (!pushMirrorOn()) { console.log("[push-mirror] PUSH_MIRROR_NOW is not on: a pushed voucher waits for the next scan, exactly as before"); return; }
   setPushMirror({
-    write: (messages, company) => supabaseSync.syncVouchers(messages, company),
+    write: (messages, company) => supabaseSync.syncVouchers(messages, company, { afterPush: true }),
     mirrors: (company) => supabaseSync.getClient() !== null && watchedCompany() === company,
-    nudge: () => watcher?.nudge() ?? (() => {}),
+    nudge: (at) => watcher?.nudge(at) ?? (() => {}),
   });
 }
 /** Stop the watcher and hand both mirrors back to their own timers (shutdown, and /api/realtime/stop). */

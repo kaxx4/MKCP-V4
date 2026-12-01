@@ -36,7 +36,9 @@
  * flight, and when the write worked and the whole move since the last scan is covered by pushes of ours (counted: one voucher created,
  * one step of the counter), the watcher does not ask the OLD mirror for a scan. Every doubt falls to the scan: a failed write, a move bigger
  * than our writes, a counter that went backwards, a credit older than `OWN_WRITE_TTL_MS`, a scan already asked since the push. The ERP mirror
- * loop is still kicked (nothing writes erp_mirror_rows from a push, so its scan is the first, not the second).
+ * loop is still kicked (nothing writes erp_mirror_rows from a push, so its scan is the first, not the second). The skipped scan is never skipped
+ * for good: the row a push writes is provisional (no AlterID, Reference, EffectiveDate, e-way or e-invoice block), so after an absorbed move the
+ * watcher asks for ONE real scan `ownRescanMs` (3 minutes) later; any scan asked for sooner covers it and cancels that one.
  *
  * Masters are NOT watched here: AltMstId has not been proved (see tallyCounters.ts), so `RealtimeSync` keeps its own cheap per-tick masters poll.
  *
@@ -73,6 +75,8 @@ export interface WatcherOptions {
   busyRetryMs: number;
   /** How long reads may keep failing before the mirrors are handed back to their own timers. */
   fallbackMs: number;
+  /** P2.7: after a move that was only our own written push, the one real scan asked for this much later (the pushed row is provisional). */
+  ownRescanMs: number;
 }
 
 export function watcherOptions(env: Record<string, string | undefined> = process.env): WatcherOptions {
@@ -84,6 +88,7 @@ export function watcherOptions(env: Record<string, string | undefined> = process
     backoffMaxMs: 60_000,
     busyRetryMs: 1_000,
     fallbackMs: n(env.CHANGE_WATCHER_FALLBACK_MS, 5 * 60_000, 1_000),
+    ownRescanMs: n(env.CHANGE_WATCHER_OWN_RESCAN_MS, 3 * 60_000, 0),
   };
 }
 
@@ -158,6 +163,7 @@ export class ChangeWatcher {
   private movedBy = 0;
   private oddMove = false;
   private lastTriggerAt = -Infinity;
+  private rescanTimer: unknown = null;
 
   constructor(private deps: WatcherDeps, private o: WatcherOptions = watcherOptions()) {}
 
@@ -188,6 +194,7 @@ export class ChangeWatcher {
     this.status.pending = null;
     this.moved = false;
     this.movedBy = 0; this.oddMove = false; this.own = [];
+    this.clear(this.rescanTimer); this.rescanTimer = null;
     this.setHealthy(false);
   }
 
@@ -327,8 +334,17 @@ export class ChangeWatcher {
     this.own = [];                                                // a scan asked for now covers every push finished before it
     if (ownOnly) {
       this.status.absorbed++;
-      this.log("the move was our own push, already written to the mirror: no voucher scan of the old mirror asked for");
+      this.log("the move was our own push, already written to the mirror: no voucher scan of the old mirror asked for now");
+      if (this.rescanTimer === null) {
+        this.rescanTimer = this.set(() => {
+          this.rescanTimer = null;
+          if (!this.status.running) return;
+          this.log(`the pushed row is provisional: one real voucher scan asked for, ${Math.round(this.o.ownRescanMs / 1000)} s after the push`);
+          try { this.deps.nudge("vouchers"); } catch (e) { this.log(`nudge failed: ${(e as Error).message}`); }
+        }, this.o.ownRescanMs);
+      }
     } else {
+      this.clear(this.rescanTimer); this.rescanTimer = null;      // a scan asked for now reads the pushed row's voucher too
       this.log(`quiet for ${this.o.debounceMs} ms (or ${this.o.capMs} ms of edits): one scan asked for`);
       try { this.deps.nudge("vouchers"); } catch (e) { this.log(`nudge failed: ${(e as Error).message}`); }
     }
