@@ -366,7 +366,7 @@ export class RealtimeSync {
       this.inFlight = false;
       // A nudge that arrived while this scan ran is waiting: run it soon, not at the next 30 s tick.
       if (this.watched && this.pending.vouchers) this.scheduleKick(KICK_RETRY_MS);
-      // P2.2: the deletion check follows a triggered scan (a deletion moves no counter, so this is the earliest it can be found with an edit).
+      // P2.2: the deletion check follows a triggered scan (a deletion moves the counter by 2, so the watcher scans for it and this is the earliest it can be named).
       if (triggeredScanDone && this.watched && this.onTriggeredScan) {
         const fn = this.onTriggeredScan;
         queueMicrotask(() => { try { fn(); } catch (e) { console.warn(`[realtime] scan listener failed: ${(e as Error).message}`); } });

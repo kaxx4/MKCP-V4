@@ -235,7 +235,26 @@ async function main(): Promise<void> {
   {
     const f = fake({ gone: GONE2, counterSeq: [{ vouchers: 500, name: CO }, { vouchers: 501, name: CO }] });
     const r = await dc.runDeletionCheck(f.deps);
-    ok("Tally's counter moved while the lists were compared: deferred, nothing pruned", r.state === "deferred" && f.calls.prunes.length === 0 && f.calls.details.length === 0);
+    ok("Tally's counter moved while the lists were compared: deferred, nothing pruned", r.state === "deferred" && f.calls.prunes.length === 0);
+  }
+  {
+    // 1-Dec-2026: a delete moves the counter by 2. A move alone must not hold the run back for ever: a missing voucher whose AlterID is at or below the first look was already there.
+    const f = fake({ gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5002, name: CO }] });   // mirror AlterIDs are 1000 + n, all below 5000
+    const r = await dc.runDeletionCheck(f.deps);
+    ok("the counter moved by 2 (a delete) and every missing voucher was already there at the first look: pruned, not deferred", r.state === "pruned" && r.removed.join() === GONE2.join() && f.calls.prunes.length === 1, `${r.state} ${r.reason ?? ""}`);
+    ok("and it says why it did not wait", f.logs.some((l) => /moved \(5000 to 5002\).*not a reason to wait/.test(l)));
+    const g = fake({ gone: GONE2, counterSeq: [{ vouchers: 1010, name: CO }, { vouchers: 1011, name: CO }] });   // gid(25) has AlterID 1025 > 1010: it could be newer than the list
+    const rg = await dc.runDeletionCheck(g.deps);
+    ok("the counter moved and one missing voucher is newer than the first look (a create could look like this): deferred, nothing pruned", rg.state === "deferred" && g.calls.prunes.length === 0, `${rg.state}`);
+    const h = fake({ gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 4998, name: CO }] });
+    const rh = await dc.runDeletionCheck(h.deps);
+    ok("a counter that went BACKWARDS is never explained: deferred, nothing pruned", rh.state === "deferred" && h.calls.prunes.length === 0 && h.calls.details.length === 0);
+    const noAlter = mkRows().map((x) => ({ ...x, alter_id: null as any }));
+    const k = fake({ rows: noAlter, gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5002, name: CO }] });
+    const rk = await dc.runDeletionCheck(k.deps);
+    ok("a mirror row with no AlterID cannot be placed before the first look: a move defers", rk.state === "deferred" && k.calls.prunes.length === 0);
+    const still = fake({ gone: GONE2, counterSeq: [{ vouchers: 5000, name: CO }, { vouchers: 5000, name: CO }] });
+    ok("(control) a counter that did not move prunes as before", (await dc.runDeletionCheck(still.deps)).state === "pruned");
   }
   {
     const f = fake({ gone: GONE2, mirrorNull: true });
@@ -330,14 +349,14 @@ async function main(): Promise<void> {
   const LIST_REPLY = (rows: Row[]) => "<ENVELOPE>\r\n <HEADER>\r\n  <VERSION>1</VERSION>\r\n  <STATUS>1</STATUS>\r\n </HEADER>\r\n <BODY>\r\n  <DESC>\r\n   <CMPINFO>\r\n    <COMPANY>0</COMPANY>\r\n    <VOUCHERTYPE>38</VOUCHERTYPE>\r\n   </CMPINFO>\r\n  </DESC>\r\n  <DATA>\r\n   <COLLECTION>\r\n"
     + rows.map((r) => `    <VOUCHER REMOTEID="${r.guid}" VCHKEY="${r.guid.slice(0, 36)}-0000b4c2:00000008" VCHTYPE="${xmlEsc(r.voucher_type)}" OBJVIEW="Invoice Voucher View">\r\n     <DATE TYPE="Date">${r.date.replace(/-/g, "")}</DATE>\r\n     <GUID>${r.guid}</GUID>\r\n     <VOUCHERTYPENAME>${xmlEsc(r.voucher_type)}</VOUCHERTYPENAME>\r\n     <ALTERID TYPE="Number"> ${r.alter_id}</ALTERID>\r\n    </VOUCHER>\r\n`).join("")
     + "   </COLLECTION>\r\n  </DATA>\r\n </BODY>\r\n</ENVELOPE>";
-  interface TallyState { rows: Row[]; vch: number; name: string; sent: string[]; failList: boolean; bumpOnList: boolean }
+  interface TallyState { rows: Row[]; vch: number; name: string; sent: string[]; failList: boolean; bumpOnList: boolean; bumpBy?: number }
   const installTally = (st: TallyState) => tallyMock.installMock(async (_u, xml) => {
     st.sent.push(xml);
     const id = /<ID>([^<]*)<\/ID>/.exec(xml)?.[1];
     if (id === "MkAlterId") return COMPANY_REPLY(st.vch, st.name);
     if (id === "MKCP_Changed_Voucher") {
       if (st.failList) throw new Error("connect ECONNRESET");
-      if (st.bumpOnList) st.vch++;
+      if (st.bumpOnList) st.vch += st.bumpBy ?? 1;
       return LIST_REPLY(st.rows);
     }
     throw new Error(`the fake Tally was sent something it does not know: ${id}`);
@@ -440,6 +459,18 @@ async function main(): Promise<void> {
     ok("real path, an unreadable mirror: failed", mr.state === "failed");
     ok("after all of those the mirror is exactly as it was, and no signal or change-list line went out", JSON.stringify(db.vouchers) === before && db.signals.length === 0 && db.events.length === 0 && db.rpcs.length === 0);
     tallyMock.uninstallMock();
+    quiet();
+  }
+  {
+    // a DELETE moves the counter by 2 while the lists are compared (the counter is above every mirror AlterID): the run is not held back for it
+    const all = mkRows();
+    const db = new FakeDb(all);
+    installTally({ rows: all.filter((r) => !GONE2.includes(r.guid)), vch: 5000, name: CO, sent: [], failList: false, bumpOnList: true, bumpBy: 2 });
+    const dm = await dc.runDeletionCheck(dc.realDeletionDeps(URL, newSync(db), () => CO, () => {}));
+    tallyMock.uninstallMock();
+    loud();
+    ok("real path, a delete that moves the counter by 2 during the read (every missing voucher older than the first look): pruned, not deferred", dm.state === "pruned" && dm.removed.join() === GONE2.join(), `${dm.state} ${dm.reason ?? ""}`);
+    ok("and the mirror lost exactly those two rows", db.vouchers.length === 60 - 2 && GONE2.every((g) => !db.vouchers.some((v) => v.guid === g)));
     quiet();
   }
   loud();
@@ -548,6 +579,21 @@ async function main(): Promise<void> {
     r2.c.stop();
   }
   {
+    // P2.1 push hold: the checker's run is background work (it waits while a push holds Tally), and the real wiring asks the push flag too
+    let bg: boolean | null = null; let heldCtx: boolean | null = null;
+    const bgc = new dc.DeletionChecker({
+      run: async () => { const c = busy.tallyCtx(); bg = !!c?.background; heldCtx = !!c?.hold; return { state: "ok", reason: null, listed: 0, mirrored: 0, missing: 0, lines: [], removed: [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0 } as any; },
+      busy: () => false, now: () => new Date(), setTimer: () => 0, clearTimer: () => {}, log: () => {},
+    }, OPTS);
+    bgc.start(); bgc.request("scan"); await flush(); bgc.stop();
+    const idx = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
+    loud();
+    ok("the deletion check runs as background work, never inside a push's hold", bg === true && heldCtx === false, `bg=${bg} hold=${heldCtx}`);
+    ok("index.ts: its busy flag includes a push being held", /new DeletionChecker\(\{[\s\S]{0,500}busy: \(\) => isTallyBusy\(\) \|\| isPushHeld\(\)/.test(idx));
+    ok("its counter reads use the shared 30 s timeout (no shorter one of its own)", /counters: \(co\) => readCounters\(tallyUrl, co\)\)?,/.test(readFileSync(join(here, "..", "src", "services", "deletionCheck.ts"), "utf8")) && (await import("../src/services/tallyCounters.js")).COUNTER_READ_TIMEOUT_MS === 30_000);
+    quiet();
+  }
+  {
     const r = checker({ active: () => false }); r.c.start();
     r.c.request("scan"); await r.clock.advance(10 * 60_000);
     ok("nothing listening (no company, no database): no run", r.runs.length === 0);
@@ -623,7 +669,7 @@ async function main(): Promise<void> {
     ok("the real prune passes no force flag of its own", !/p_force/.test(readFileSync(join(here, "..", "src", "services", "deletionCheck.ts"), "utf8")));
     const index = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
     ok("index.ts starts it only through startDeletionCheck, which returns unless DELETION_CHECK is on or dryrun", /function startDeletionCheck\(\)[\s\S]{0,200}if \(mode === "off"\)[\s\S]{0,160}return;/.test(index));
-    ok("its busy flag is the watcher's (isTallyBusy, the old mirror scan, the primary loops)", /deletion = new DeletionChecker\(\{[\s\S]{0,520}isTallyBusy\(\) \|\| realtime\.isBusy\(\) \|\| !!primary\?\.isBusy\(\)/.test(index));
+    ok("its busy flag is the watcher's (isTallyBusy, a held push, the old mirror scan, the primary loops)", /deletion = new DeletionChecker\(\{[\s\S]{0,520}isTallyBusy\(\) \|\| isPushHeld\(\) \|\| realtime\.isBusy\(\) \|\| !!primary\?\.isBusy\(\)/.test(index));
     ok("the change watcher module is untouched in what it asks for (still no write, no new request)", cw.changeWatcherOn({}) === false);
   }
 

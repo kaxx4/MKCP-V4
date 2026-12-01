@@ -774,7 +774,7 @@ function stopChangeWatcher(): void {
 process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is ending */ } });
 
 /**
- * P2.2: the deletion check (OFF unless DELETION_CHECK=on). A deletion moves no counter, so it is found by comparing Tally's trimmed voucher list with
+ * P2.2: the deletion check (OFF unless DELETION_CHECK=on). A deletion moves the counter by 2 but Tally cannot name what went, so it is found by comparing Tally's trimmed voucher list with
  * the old mirror's rows (deletionCheck.ts). It runs right after a counter-triggered scan (the realtime scan listener, only while the watcher is
  * healthy), every 5 minutes in office hours, and after the nightly sync; never while anything else holds Tally; one at a time.
  */
@@ -792,7 +792,7 @@ function startDeletionCheck(): void {
     run: () => runDeletionCheck(deps, undefined, mode),
     /* Held for the whole run, the same flag a push and a person's sync respect: the old mirror scans, the watcher's reads and the push agent wait for it. */
     hold: { begin: beginTallyWork, end: endTallyWork },
-    busy: () => isTallyBusy() || realtime.isBusy() || !!primary?.isBusy(),
+    busy: () => isTallyBusy() || isPushHeld() || realtime.isBusy() || !!primary?.isBusy(),
     active: () => company() !== null && realtime.getStatus().running && supabaseSync.getClient() !== null,
   });
   realtime.setScanListener(() => deletion?.request("scan"));

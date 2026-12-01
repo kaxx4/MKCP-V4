@@ -2,9 +2,9 @@
  * JOB: find vouchers that were deleted in Tally and take them out of the mirror, naming each one (P2.2, owner 29-Nov-2026).
  *
  * ── Why ───────────────────────────────────────────────────────────────────
- * A deletion moves no counter (Tally's voucher counter AltVchId only moves on a create or an edit), so the change watcher (P2.1) never sees
- * one, and Tally cannot name a voucher that is gone. The only way to find a deletion is to compare lists: every voucher key Tally holds now
- * against every voucher key the mirror holds. A key the mirror has and Tally does not is a deleted voucher. The name ("Payment 1853/26-27
+ * A deletion moves Tally's voucher counter (AltVchId) by 2, a create or an edit by 1 (dummy run, 1-Dec-2026), so the change watcher (P2.1)
+ * does see one and its scan is followed by this check. But the counter only says "something moved", and Tally cannot name a voucher that is
+ * gone. The only way to find a deletion is to compare lists: every voucher key Tally holds now against every voucher key the mirror holds. A key the mirror has and Tally does not is a deleted voucher. The name ("Payment 1853/26-27
  * deleted in Tally") comes from the mirror's own row, read before it is removed.
  *
  * ── The one Tally read ────────────────────────────────────────────────────
@@ -23,14 +23,18 @@
  *  4. The list is at least 80 % of the mirror's count in that window, and at least 80 % of the mirror's rows are in it (the same floor as the
  *     ERP mirror: a list shorter than that is a bad read).
  *  5. At most `cap` (20) vouchers are missing. More than that is a loud refusal, not a prune: a mass "deletion" is far more likely a bad read.
- *  6. Tally's voucher counter did not move between the first look and the last (a voucher created while the lists were being compared would
- *     look "missing from Tally" the other way round); a moved counter defers the run, it prunes nothing and is tried again soon.
+ *  6. Nothing newer than the first look is judged. If Tally's voucher counter moved between the first look and the last, a voucher created
+ *     meanwhile would look "missing from Tally" the other way round, so the run is deferred (nothing pruned, tried again in seconds, at most 6
+ *     times, then the timer). A move alone is NOT a reason to wait for ever: a delete moves the counter too (by 2). So after a forward move each
+ *     missing voucher is checked against its own mirror row: when its AlterID is at or below the counter of the first look it already existed
+ *     then, was in Tally before the list was read, and its absence is a real deletion. Only a voucher the first look cannot vouch for (a newer
+ *     or unknown AlterID), or a counter that went backwards, defers the run.
  *  7. Every missing voucher can be named from the mirror's own row.
  * The prune itself is `SupabaseSync.pruneDeletedVouchers`: the existing per-day prune with its mass-deletion guard, one named GUID at a time in
  * effect, never a broad delete; days the guard refuses are reported as held, not forced.
  *
  * ── When it runs ──────────────────────────────────────────────────────────
- * Right after every counter-triggered voucher scan; every 5 minutes inside office hours (09:00 to 21:00 India time, `inOfficeHours`) when
+ * Right after every counter-triggered voucher scan (a delete is one: it moves the counter by 2); every 5 minutes inside office hours (09:00 to 21:00 India time, `inOfficeHours`) when
  * nothing else has run it; and after the nightly full sync. Never while a push, a person's sync, a mirror run or a scan holds Tally (the same
  * busy flags as the watcher); one at a time.
  *
@@ -41,6 +45,7 @@
 import { sameCompany, type TallyCounters } from "./tallyCounters.js";
 import { indiaMinuteOfDay } from "./nightWindow.js";
 import { readCounters } from "./tallyCounters.js";
+import { runAsBackground } from "./tallyBusy.js";
 import { tallyMirrorReads } from "./erpMirrorSync.js";
 import { isRealGuidShape, type SupabaseSync } from "./supabaseSync.js";
 
@@ -224,8 +229,10 @@ export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = 
     try { c1 = await deps.counters(company); } catch (e) { return fail(`the second counter read failed: ${(e as Error).message}`, { listed: list.length, mirrored, missing: missingGuids.length }); }
     if (c1.name && !sameCompany(c1.name, company)) return refuse(`Tally answered for another company after the list read ("${c1.name}", not "${company}")`, { listed: list.length, mirrored, missing: missingGuids.length });
     if (c1.vouchers === null) return fail("Tally's second counter reply carried no voucher counter", { listed: list.length, mirrored, missing: missingGuids.length });
-    if (c1.vouchers !== c0.vouchers) {
-      log(`Tally's voucher counter moved (${c0.vouchers} to ${c1.vouchers}) while the lists were compared; nothing pruned, trying again soon`);
+    const moved = c1.vouchers !== c0.vouchers;
+    const forward = moved && c1.vouchers > c0.vouchers;
+    if (moved && !forward) {
+      log(`Tally's voucher counter went backwards (${c0.vouchers} to ${c1.vouchers}) while the lists were compared; nothing pruned, trying again soon`);
       return report("deferred", "Tally's voucher counter moved while the lists were compared", { listed: list.length, mirrored, missing: missingGuids.length });
     }
 
@@ -236,6 +243,17 @@ export async function runDeletionCheck(deps: DeletionDeps, o: DeletionOptions = 
     const unnamed = missingGuids.filter((g) => !byGuid.has(g));
     if (unnamed.length > 0) return refuse(`${unnamed.length} missing voucher(s) have no mirror row to name them from (they went while the check ran); nothing pruned, the next run settles it`, { listed: list.length, mirrored, missing: missingGuids.length });
     const rows = missingGuids.map((g) => byGuid.get(g)!);
+    if (forward) {
+      /* The counter moved forward. A delete does that (by 2), so it is not a reason to wait; a create does too, and that voucher could be missing from
+         the list only because it is newer than the list. A row whose AlterID is at or below the first counter existed before the list was read. */
+      const first = c0.vouchers as number;
+      const newer = rows.filter((r) => !(typeof r.alter_id === "number" && Number.isFinite(r.alter_id) && r.alter_id <= first));
+      if (newer.length > 0) {
+        log(`Tally's voucher counter moved (${c0.vouchers} to ${c1.vouchers}) while the lists were compared and ${newer.length} missing voucher(s) are newer than, or cannot be placed before, the first look; nothing pruned, trying again soon`);
+        return report("deferred", "Tally's voucher counter moved while the lists were compared", { listed: list.length, mirrored, missing: missingGuids.length });
+      }
+      log(`Tally's voucher counter moved (${c0.vouchers} to ${c1.vouchers}) while the lists were compared, but every missing voucher was already in Tally at the first look (its AlterID is at or below ${first}); a delete moves the counter too, so this is not a reason to wait`);
+    }
 
     log(`${rows.length} voucher(s) in the mirror are not in Tally: ${rows.map(detailLine).join("; ")}`);
     if (mode === "dryrun") {
@@ -391,7 +409,7 @@ export class DeletionChecker {
     let rep: DeletionReport;
     let held = false;
     try { this.d.hold?.begin(); held = !!this.d.hold; } catch (e) { this.log(`could not hold the Tally flag: ${(e as Error).message}`); }
-    try { rep = await this.d.run(); } catch (e) { rep = report("failed", (e as Error).message); this.log(`run threw: ${rep.reason}`); } finally {
+    try { rep = await runAsBackground(() => this.d.run()); } catch (e) { rep = report("failed", (e as Error).message); this.log(`run threw: ${rep.reason}`); } finally {
       this.inFlight = false;
       if (held) { try { this.d.hold?.end(); } catch (e) { this.log(`could not release the Tally flag: ${(e as Error).message}`); } }
     }
