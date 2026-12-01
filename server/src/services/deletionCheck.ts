@@ -9,7 +9,7 @@
  *
  * ── The one Tally read ────────────────────────────────────────────────────
  * The trimmed list the ERP mirror already sends for its night check and its mark (`ERP_MIRROR_MARK_DEF` through `buildChangedVoucherXml`, read by
- * `tallyMirrorReads().highest()`): Guid, Date, AlterID, VoucherTypeName for every voucher, no entry blocks, about 4 s on the live books, 5.2 s on
+ * `readVoucherList()` in tally/mirrorListRead.ts, the same read `tallyMirrorReads().highest()` uses): Guid, Date, AlterID, VoucherTypeName for every voucher, no entry blocks, about 4 s on the live books, 5.2 s on
  * the dummy. No new request shape is written here: this file builds no Tally request at all (the allowlist test checks that), so it cannot send
  * a type, method or collection id that has not been proved against Tally. VoucherNumber is not asked for: the mirror's own row names the voucher.
  * The company name is checked with the proven counter read (`readCounters`, 10 ms) before the list and again after the mirror read.
@@ -46,7 +46,7 @@ import { sameCompany, type TallyCounters } from "./tallyCounters.js";
 import { indiaMinuteOfDay } from "./nightWindow.js";
 import { readCounters } from "./tallyCounters.js";
 import { runAsBackground } from "./tallyBusy.js";
-import { tallyMirrorReads } from "./erpMirrorSync.js";
+import { readVoucherList } from "./tally/mirrorListRead.js";
 import { isRealGuidShape, type SupabaseSync } from "./supabaseSync.js";
 
 /**
@@ -115,7 +115,7 @@ export interface DeletionDeps {
   company: () => string | null;
   /** The counter read (readCounters). Throws when Tally gives no answer. */
   counters: (company: string) => Promise<TallyCounters>;
-  /** The trimmed voucher list (tallyMirrorReads().highest().vouchers). Throws on a read error. */
+  /** The trimmed voucher list (readVoucherList().vouchers). Throws on a read error. */
   list: (company: string) => Promise<TallyListVoucher[]>;
   /** The mirror's GUIDs and dates from `from` to `to`, ISO dates inclusive. Null when it cannot answer. */
   mirrorRows: (company: string, from: string, to: string) => Promise<MirrorRef[] | null>;
@@ -440,7 +440,7 @@ export function realDeletionDeps(tallyUrl: string, sync: SupabaseSync, company: 
   return {
     company,
     counters: (co) => readCounters(tallyUrl, co),
-    list: async (co) => (await tallyMirrorReads(tallyUrl, co).highest()).vouchers ?? [],
+    list: async (co) => (await readVoucherList(tallyUrl, co)).vouchers ?? [],
     mirrorRows: (co, from, to) => sync.mirrorDayRows(co, from, to),
     mirrorDetails: (co, guids) => sync.mirrorVoucherDetails(co, guids),
     prune: (co, rows) => sync.pruneDeletedVouchers(co, rows),

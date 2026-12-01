@@ -305,6 +305,7 @@ async function main(): Promise<void> {
     "services/reconcile.ts": "Part A (reconcile, Tally half)",
     "tally.ts": "Part A (HEALTH_XML)",
     "services/tallyCounters.ts": "Part A (readCounters, the change watcher's counter read; the unused AltMstId probe); also checked below for its exact field list",
+    "services/tally/mirrorListRead.ts": "Part A (the mark read, through the deletionCheck list read above and the ERP mirror's highest(); one read request built by buildChangedVoucherXml, writes nothing)",
     "services/deletionCheck.ts": "Part A (its list read and counter read through the real entry points); builds no request of its own, checked below",
     "services/statusRoutine.ts": "builds no request of its own since P2.1: readAlterId calls tallyCounters.readCounters (imports dotenv/config, so it is not run here)",
     "services/erpMirrorSync.ts": "Part A (its CollectionDefs through xmlBuilder)",

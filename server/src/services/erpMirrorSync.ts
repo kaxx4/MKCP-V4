@@ -86,6 +86,10 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { CollectionDef } from "../types.js";
 import { tallyPost } from "../tally.js";
 import { buildCollectionXml, buildChangedVoucherXml } from "./xmlBuilder.js";
+import { readVoucherList, ERP_MIRROR_MARK_DEF, assertParsedCollection, isoOf, type DayCheckVoucher } from "./tally/mirrorListRead.js";
+/* The mark read and its list helpers live in tally/mirrorListRead.ts (a neutral, read-only module the deletion check also uses); re-exported so every importer of this file is unchanged. */
+export { ERP_MIRROR_MARK_DEF, assertParsedCollection };
+export type { DayCheckVoucher };
 import { convertVouchers, txt as tallyText, arr as tallyList } from "../converters/convert.js";
 import { parseTallyAmount } from "./xml.js";
 import { TRANSACTION_COLLECTIONS } from "../config/collections.js";
@@ -110,18 +114,6 @@ export const ERP_MIRROR_VOUCHER_DEF: CollectionDef = {
     ...(TRANSACTION_COLLECTIONS.find((c) => c.name === "vouchers")?.fetch ?? []).filter((f) => f !== "AllLedgerEntries"),
   ],
   timeout: 180_000,
-  parallel: false,
-};
-
-/** Only the AlterID and date of every voucher: the cheap read for the mark (about 4 s on the live books). */
-export const ERP_MIRROR_MARK_DEF: CollectionDef = {
-  name: "erpMirrorMark",
-  tallyCollection: "Voucher",
-  metadataType: "Voucher",
-  category: "transaction",
-  /* Guid too (0119): the nightly check compares the mirror key by key (A11). VoucherTypeName (D-M.279): so the check can see a whole type missing. */
-  fetch: ["AlterID", "Date", "Guid", "VoucherTypeName"],
-  timeout: 120_000,
   parallel: false,
 };
 
@@ -234,10 +226,6 @@ export interface MirrorRow {
   row: Record<string, unknown>;
 }
 
-const isoOf = (yyyymmdd: unknown): string | null => {
-  const d = String(yyyymmdd ?? "").replace(/\D/g, "");
-  return d.length === 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : null;
-};
 const money = (s: unknown): number => {
   const n = parseFloat(String(s ?? "0").replace(/,/g, ""));
   return Number.isFinite(n) ? n : 0;
@@ -565,8 +553,6 @@ export interface MirrorTally {
   loadedPeriod(): Promise<LoadedPeriod>;
 }
 
-/** One voucher as the nightly check sends it: key, ISO date, AlterID (raw; the database checks each). */
-export interface DayCheckVoucher { k: string; d: string | null; a: number | null; /** voucher type, for the type-vanished guard only; never sent to the database */ t?: string | null }
 
 export interface SwapResult {
   state: "swapped" | "refused";
@@ -610,41 +596,12 @@ export interface MirrorStore {
 /** One Owner acceptance waiting to be applied (migration 0121). */
 export interface AcceptedRun { acceptance: string; run_id: string; accepted_at?: string; expires_at?: string }
 
-/** Throws unless the parsed reply is a collection (an error envelope is never "empty"). */
-export function assertParsedCollection(parsed: any, what: string): any {
-  const data = parsed?.ENVELOPE?.BODY?.DATA;
-  if (data === undefined || data === null || typeof data !== "object" || !("COLLECTION" in data)) {
-    throw new Error(`Tally's answer to ${what} has no collection in it, so it is not a list of vouchers`);
-  }
-  return parsed;
-}
-
 type Post = (url: string, xml: string, timeoutMs: number, raw: boolean) => Promise<any>;
 
 /** The real Tally reads, one request at a time (the caller awaits each). */
 export function tallyMirrorReads(tallyUrl: string, company: string, post: Post = (u, x, t, r) => tallyPost(u, x, t, r)): MirrorTally {
   return {
-    async highest() {
-      const parsed = assertParsedCollection(await post(tallyUrl, buildChangedVoucherXml(ERP_MIRROR_MARK_DEF, company, 0), ERP_MIRROR_MARK_DEF.timeout, false), "the AlterID read");
-      const list = convertVouchers(parsed).tallymessage;
-      let alterId = 0, latest: string | null = null, undated = 0;
-      const byDay: Record<string, number> = {};
-      const vouchers: DayCheckVoucher[] = [];
-      for (const v of list) {
-        if (Number(v.alterid) > alterId) alterId = Number(v.alterid);
-        const d = isoOf(v.date);
-        if (!d) undated++;
-        if (d) byDay[d] = (byDay[d] ?? 0) + 1;
-        if (d && (!latest || d > latest)) latest = d;
-        const a = String(v.alterid ?? "").trim();
-        /* Tally never gives an AlterID of 0, and the converter turns a missing one into 0: so 0 is "missing". */
-        vouchers.push({ k: String(v.guid ?? "").trim(), d, a: /^\d+$/.test(a) && Number(a) > 0 ? Number(a) : null, t: String(v.vouchertypename ?? "").trim() || null });
-      }
-      /* Review 1-5 item 5: vouchers with no AlterID on any of them is a read
-         that did not work (G7), not a mark of 0 to read everything above. */
-      if (list.length > 0 && !(alterId > 0)) throw new Error(`refused: the AlterID read returned ${list.length} vouchers and no AlterID on any of them, so there is no mark; nothing is read or swapped`);
-      return { alterId, latestDate: latest, count: list.length, byDay, vouchers, undated };
-    },
+    highest: () => readVoucherList(tallyUrl, company, post),
     async vouchersOn(day: string) {
       const parsed = assertParsedCollection(await post(tallyUrl, buildCollectionXml(ERP_MIRROR_VOUCHER_DEF, company, day, day), ERP_MIRROR_VOUCHER_DEF.timeout, false), `the read of ${day}`);
       return withVoucherExtras(convertVouchers(parsed).tallymessage, parsed);

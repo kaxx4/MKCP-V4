@@ -664,7 +664,21 @@ async function main(): Promise<void> {
   {
     const src = readFileSync(join(here, "..", "src", "services", "deletionCheck.ts"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     ok("deletionCheck.ts writes no Tally request of its own (no envelope, no collection, no tallyPost)", !/<ENVELOPE>|<NATIVEMETHOD>|<COLLECTION|tallyPost\(/.test(src));
-    ok("it reads the list through the ERP mirror's tallyMirrorReads and the counter through readCounters", /tallyMirrorReads\(/.test(src) && /readCounters\(/.test(src));
+    ok("it reads the list through the neutral readVoucherList and the counter through readCounters, and does not import the ERP mirror sync", /readVoucherList\(/.test(src) && /readCounters\(/.test(src) && !/erpMirrorSync/.test(src));
+    // the neutral module is read-only: one read request, built by the existing builder, and nothing that writes
+    const neutral = readFileSync(join(here, "..", "src", "services", "tally", "mirrorListRead.ts"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "").replace(/^import .*$/gm, "");
+    ok("tally/mirrorListRead.ts is read-only: no Import, no push, no safePush, no database client, no fetch of its own, no hand-written envelope", !/Import|safePush|voucherPusher|supabase|\.rpc\(|\.insert\(|\.upsert\(|\.update\(|\.delete\(|fetch\(|<ENVELOPE>|<NATIVEMETHOD>|ACTION=|<TALLYMESSAGE/i.test(neutral));
+    ok("and its only Tally call is the one tallyPost default of the list read, with the request built by buildChangedVoucherXml", (neutral.match(/tallyPost\(/g) ?? []).length === 1 && (neutral.match(/buildChangedVoucherXml\(/g) ?? []).length === 1 && /ERP_MIRROR_MARK_DEF/.test(neutral));
+    const neutralFull = readFileSync(join(here, "..", "src", "services", "tally", "mirrorListRead.ts"), "utf8");
+    ok("and its imports are only the types, tallyPost, the request builder and the converter", [...neutralFull.matchAll(/^import .* from "([^"]+)";/gm)].map((m) => m[1]).sort().join() === "../../converters/convert.js,../../tally.js,../../types.js,../xmlBuilder.js");
+    // the ERP mirror still gets the same answer, through the moved code
+    {
+      const reply = { ENVELOPE: { BODY: { DATA: { COLLECTION: { VOUCHER: [
+        { GUID: "g-1", DATE: "20261101", ALTERID: "7", VOUCHERTYPENAME: "Sales" }, { GUID: "g-2", DATE: "20261103", ALTERID: "9", VOUCHERTYPENAME: "Payment" } ] } } } } };
+      const viaMirror = await erpMirror.tallyMirrorReads("http://x", CO, async () => reply).highest();
+      const viaNeutral = await (await import("../src/services/tally/mirrorListRead.js")).readVoucherList("http://x", CO, async () => reply);
+      ok("the ERP mirror's tallyMirrorReads().highest() and the neutral readVoucherList() give the same answer, and erpMirrorSync still exports the mark definition", JSON.stringify(viaMirror) === JSON.stringify(viaNeutral) && viaNeutral.alterId === 9 && viaNeutral.count === 2 && erpMirror.ERP_MIRROR_MARK_DEF === (await import("../src/services/tally/mirrorListRead.js")).ERP_MIRROR_MARK_DEF, JSON.stringify(viaNeutral).slice(0, 120));
+    }
     ok("nothing in it can write to Tally (no Import, no push)", !/Import|safePush|voucherPusher/.test(src));
     ok("the real prune passes no force flag of its own", !/p_force/.test(readFileSync(join(here, "..", "src", "services", "deletionCheck.ts"), "utf8")));
     const index = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
