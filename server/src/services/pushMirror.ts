@@ -1,0 +1,117 @@
+/**
+ * JOB: right after safePush has read a pushed voucher back, write that ONE voucher into the old mirror (P2.7, "a pushed voucher shows at once").
+ *
+ * ── Why ───────────────────────────────────────────────────────────────────
+ * The v3 stress test measured push to visible at 25 to 145 s: the voucher was in Tally and the push said done, but the mirror (the tables the
+ * web app reads) only learned of it at the next scan. Everything needed is already in hand: safePush has just read the voucher back from Tally.
+ *
+ * ── What it does ──────────────────────────────────────────────────────────
+ *  1. Takes the voucher block safePush READ BACK, never the payload we sent. What was sent is a wish; what Tally returned is the books.
+ *  2. Makes it the same message shape a scan makes (the one parser, then `convertVouchers`), and refuses it when it is not trustworthy:
+ *     no GUID (a made-up key would later duplicate the row), a date that does not parse, an empty ledger line (`voucherProblem`, the ERP
+ *     mirror's own test, shared).
+ *  3. Hands it to the existing one-voucher path, `SupabaseSync.syncVouchers([message], company)`. That is the writer every scan uses: the row,
+ *     its ledger and inventory lines in one go, the change list, and the change signal (`mirror_change_signal`, after the commit) the web
+ *     patches its screens from. No new writer is built here.
+ *  4. Tells the change watcher (`nudge`) before the write and how it went after, so the counter move this push made is not scanned a second time.
+ *
+ * ── What it does not do ───────────────────────────────────────────────────
+ *  - It sends NOTHING to Tally. The read-back is safePush's own request; this module imports no transport and makes no request.
+ *  - It never fails a push. Any error, a missing client, a write that takes longer than `PUSH_MIRROR_TIMEOUT_MS`: one log line, and the
+ *    normal scan catches the voucher up (the watcher is told the write failed, so it does not skip that scan).
+ *  - It writes only a Create that created. An edit, a cancel or a delete go through the normal scan: an edit's change-list entry needs the new
+ *    AlterID, which the read-back does not carry (below), and a deletion has no row to write.
+ *  - It does not write the ERP mirror (`erp_mirror_rows`): nothing writes one voucher there today and it is not live until go-live. The ERP
+ *    mirror loop is still kicked by the watcher as before.
+ *
+ * ── The row is provisional ────────────────────────────────────────────────
+ * safePush's read-back (MkVerify) names a short field list. It returns the GUID and MASTERID without being asked, but not the AlterID (probed
+ * on the dummy, 6-Nov-2026, scripts/probe-readback-alterid.ts), nor Reference, EffectiveDate or the e-way and e-invoice blocks (all empty on
+ * a voucher that was only just created). So the row carries `alter_id` null, not 0 (G7: not asked is not zero). The next scan that reads above
+ * the cursor finds it unmatched, rewrites it in full and announces it; the cursor is not moved by this write. That scan is the floor.
+ *
+ * ── OFF by default ────────────────────────────────────────────────────────
+ * `PUSH_MIRROR_NOW=on` starts it (`pushMirrorOn`, read when the agent starts, never at import). Off: safePush behaves exactly as before, the
+ * hook below is never installed and `afterReadBack` returns at once.
+ */
+import { parseTallyBody } from "../tally.js";
+import { convertVouchers } from "../converters/convert.js";
+import { voucherProblem } from "./voucherProblem.js";
+
+/** The longest the push waits for the mirror write. A write that is still running after this carries on by itself; the push goes on. */
+export const PUSH_MIRROR_TIMEOUT_MS = 8_000;
+
+/** True only when PUSH_MIRROR_NOW=on. Off by default until the dummy rig has timed push to visible. */
+export function pushMirrorOn(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.PUSH_MIRROR_NOW ?? "").trim().toLowerCase() === "on";
+}
+
+export interface PushMirrorDeps {
+  /** The old mirror's one-voucher writer: `SupabaseSync.syncVouchers` (row, lines, change list, change signal). */
+  write: (messages: any[], company: string) => Promise<void>;
+  /** Is this the company the old mirror keeps? A push to any other company (last year's books) is not written. */
+  mirrors: (company: string) => boolean;
+  /** The change watcher's `nudge`: called before the write; the function it returns is told how the write went. Absent: nothing to tell. */
+  nudge?: () => (ok: boolean) => void;
+  log?: (line: string) => void;
+  timeoutMs?: number;
+}
+
+let installed: PushMirrorDeps | null = null;
+/** Install (or remove, with null) the one-voucher writer. Called once at start-up when PUSH_MIRROR_NOW=on. */
+export function setPushMirror(deps: PushMirrorDeps | null): void { installed = deps; }
+
+export type PushMirrorOutcome =
+  | { state: "off" }
+  | { state: "skipped"; why: string }
+  | { state: "written" }
+  | { state: "failed"; why: string };
+
+/**
+ * Pure: the voucher block safePush read back, as the message a scan would have made for it, or why not. No request, no database.
+ * `alterid` is made null: the converter's 0 means "not in the reply", and a 0 stored as an AlterID would read as real.
+ */
+export function pushedMessage(readBackBlock: string): { message: any } | { problem: string } {
+  if (!/<VOUCHER\b[\s\S]*<\/VOUCHER>/.test(readBackBlock)) return { problem: "the read-back held no voucher block" };
+  let parsed: any;
+  try { parsed = parseTallyBody(`<ENVELOPE><BODY><DATA><COLLECTION>${readBackBlock}</COLLECTION></DATA></BODY></ENVELOPE>`); }
+  catch (e) { return { problem: `the read-back could not be parsed (${(e as Error).message})` }; }
+  const messages = convertVouchers(parsed).tallymessage;
+  if (messages.length !== 1) return { problem: `the read-back held ${messages.length} vouchers, not one` };
+  const v = messages[0];
+  const bad = voucherProblem(v);
+  if (bad) return { problem: bad };
+  return { message: { ...v, alterid: null } };
+}
+
+/**
+ * Called by safePush after a Create has been read back and matched. Never throws, never sends anything to Tally. Returns what it did, for the
+ * log and for tests.
+ */
+export async function afterReadBack(args: { company: string; voucherType: string; voucherNumber?: string; readBackBlock: string }): Promise<PushMirrorOutcome> {
+  const d = installed;
+  if (!d) return { state: "off" };
+  const log = d.log ?? ((l: string) => console.log(`[push-mirror] ${l}`));
+  const label = `${args.voucherType} ${args.voucherNumber ?? ""}`.trim();
+  let settle: ((ok: boolean) => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    if (!d.mirrors(args.company)) { log(`${label}: not written, the mirror does not keep "${args.company}"`); return { state: "skipped", why: "company not mirrored" }; }
+    const m = pushedMessage(args.readBackBlock);
+    if ("problem" in m) { log(`${label}: not written, ${m.problem}; the next scan will bring it in`); return { state: "skipped", why: m.problem }; }
+    try { settle = d.nudge?.() ?? null; } catch (e) { log(`${label}: the watcher could not be told (${(e as Error).message})`); }
+    const write = d.write([m.message], args.company);
+    const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`the write took over ${(d.timeoutMs ?? PUSH_MIRROR_TIMEOUT_MS) / 1000} s`)), d.timeoutMs ?? PUSH_MIRROR_TIMEOUT_MS); (timer as any).unref?.(); });
+    write.catch(() => { /* a write that loses the race is judged by the race below */ });
+    await Promise.race([write, late]);
+    settle?.(true);
+    return { state: "written" };
+  } catch (e) {
+    try { settle?.(false); } catch { /* the watcher only loses a hint */ }
+    const why = (e as Error)?.message ?? String(e);
+    log(`${label}: the mirror write failed (${why}); the push stands and the next scan will bring it in`);
+    return { state: "failed", why };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}

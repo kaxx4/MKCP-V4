@@ -90,6 +90,8 @@ import { convertVouchers, txt as tallyText, arr as tallyList } from "../converte
 import { parseTallyAmount } from "./xml.js";
 import { TRANSACTION_COLLECTIONS } from "../config/collections.js";
 import { tallyBlobFrom } from "./erpTallyShape.js";
+import { isoOf, isAccountingType, voucherProblem } from "./voucherProblem.js";
+export { isAccountingType, voucherProblem };
 
 /** The ERP mirror's voucher fields for this half: header, identity, ledger lines (for totals). */
 export const ERP_MIRROR_VOUCHER_DEF: CollectionDef = {
@@ -234,10 +236,6 @@ export interface MirrorRow {
   row: Record<string, unknown>;
 }
 
-const isoOf = (yyyymmdd: unknown): string | null => {
-  const d = String(yyyymmdd ?? "").replace(/\D/g, "");
-  return d.length === 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : null;
-};
 const money = (s: unknown): number => {
   const n = parseFloat(String(s ?? "0").replace(/,/g, ""));
   return Number.isFinite(n) ? n : 0;
@@ -260,35 +258,6 @@ export function scrubName(kind: string, name: string | null | undefined, salt: s
 export function scrubSaltFrom(machineKey: string): string {
   if (!machineKey) throw new Error("refused: no machine key, so test names cannot be scrubbed");
   return createHmac("sha256", machineKey).update("erp-mirror-scrub-v1").digest("hex");
-}
-
-/** Voucher types that always carry ledger lines (inventory-only types such as orders and notes do not). */
-const ACCOUNTING_TYPE = /^(sales|purchase|receipt|payment|contra|journal|credit note|debit note)\b/i;
-const NOT_ACCOUNTING = /order|delivery|receipt note|rejection|memo|stock|physical/i;
-export const isAccountingType = (t: string | null) => !!t && ACCOUNTING_TYPE.test(t) && !NOT_ACCOUNTING.test(t);
-
-/**
- * Pure: why this converted voucher cannot be trusted as read, or null. An
- * empty placeholder line (no ledger name) is what Tally sends for a big pull
- * it truncated; an accounting voucher with no lines at all is the same failure.
- */
-export function voucherProblem(v: any): string | null {
-  if (!String(v?.guid ?? "").trim()) return "no GUID";
-  if (!isoOf(v?.date)) return "a date that did not parse";
-  const lines = Array.isArray(v.allledgerentries) ? v.allledgerentries : [];
-  /* D-M.292 (go-live night, 15-Nov-2026): Tally keeps a CANCELLED voucher as one ledger line with no name and amount 0 (5 such vouchers in the live
-     books; the first full run stopped on one of 28-Apr). That line is the voucher as stored, not a truncated pull, so it is kept as read. Every other
-     empty line, and an empty line with an amount on a cancelled voucher, still fails the run. */
-  const type = String(v.vouchertypename ?? "").trim() || null;
-  const namelessZero = (e: any) => !String(e?.ledgername ?? "").trim() && Math.abs(Number(String(e?.amount ?? "0").replace(/,/g, "")) || 0) === 0;
-  const cancelledShape = (e: any) => v.iscancelled === true && namelessZero(e);
-  /* D-M.297 (go-live night, 15-Nov-2026): a stock-only voucher (Stock Journal, Delivery Note, Physical Stock: types that may carry no ledger lines at all) is
-     kept by Tally as ONE nameless line of 0: no accounts, not a truncated pull (one Stock Journal of 30-Oct stopped the full run). Only that exact shape on a
-     type that is not an accounting type: an accounting voucher with it, a second line, or an amount still fails the run. */
-  const stockOnlyShape = !isAccountingType(type) && lines.length === 1 && namelessZero(lines[0]);
-  if (!stockOnlyShape && lines.some((e: any) => !String(e?.ledgername ?? "").trim() && !cancelledShape(e))) return "an empty ledger line (a placeholder)";
-  if (v.iscancelled !== true && lines.length === 0 && isAccountingType(type)) return `no ledger lines on a ${type}`;
-  return null;
 }
 
 /**

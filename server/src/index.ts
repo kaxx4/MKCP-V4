@@ -13,6 +13,7 @@ import { SupabaseSync } from "./services/supabaseSync.js";
 import { RealtimeSync } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { setBeatCounterSource } from "./services/agentBeat.js";
+import { pushMirrorOn, setPushMirror } from "./services/pushMirror.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy } from "./services/tallyBusy.js";
@@ -758,6 +759,19 @@ function startChangeWatcher(): void {
   watcher.start();
   setBeatCounterSource(() => watcher?.status.counters?.vouchers ?? null);   // P2.8: the office PC's beat carries the last counter this watcher read
 }
+/**
+ * P2.7: a pushed voucher shows at once (OFF unless PUSH_MIRROR_NOW=on). safePush, after its read-back, writes that one voucher into the old
+ * mirror through the sync's own `syncVouchers`, and tells the change watcher so the counter move is not scanned twice. Only for the company the
+ * old mirror keeps, and only with a live client: with none, nothing is written and nothing is credited to the watcher.
+ */
+function startPushMirror(): void {
+  if (!pushMirrorOn()) { console.log("[push-mirror] PUSH_MIRROR_NOW is not on: a pushed voucher waits for the next scan, exactly as before"); return; }
+  setPushMirror({
+    write: (messages, company) => supabaseSync.syncVouchers(messages, company),
+    mirrors: (company) => supabaseSync.getClient() !== null && watchedCompany() === company,
+    nudge: () => watcher?.nudge() ?? (() => {}),
+  });
+}
 /** Stop the watcher and hand both mirrors back to their own timers (shutdown, and /api/realtime/stop). */
 function stopChangeWatcher(): void {
   watcher?.stop();
@@ -850,6 +864,7 @@ const httpServer = app.listen(PORT, BIND_HOST, () => {
   applyWatcherHealth();
   startOfficeBoot();
   startChangeWatcher();
+  startPushMirror();
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {

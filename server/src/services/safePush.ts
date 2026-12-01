@@ -20,6 +20,7 @@ import { supabaseClient } from "./supabaseClient.js";
 import { financialYearOf } from "./remoteId.js";
 import type { VoucherPayload, PushResult } from "../types.js";
 import { refuseCompanyWrite } from "./tallyRole.js";
+import { afterReadBack } from "./pushMirror.js";
 
 /**
  * Every voucher number the mirror already holds for one type, in the same
@@ -686,6 +687,12 @@ export async function safePush(
   }
 
   const differences = [...diffStored(payload, mine), ...diffIdentity(payload, masters, mine)];
+  /* P2.7: a Create that Tally created and the read-back matched is written into the old mirror at once, from what Tally returned (never from
+     what was sent). OFF unless PUSH_MIRROR_NOW=on installed the writer (pushMirror.ts). It sends nothing to Tally, never throws, and a failed
+     write only logs: the push result below is the same either way. An edit, a cancel or a delete wait for the normal scan. */
+  if (differences.length === 0 && action === "Create" && !createBecameAlter) {
+    await afterReadBack({ company, voucherType: payload.voucherType, voucherNumber: payload.voucherNumber, readBackBlock: mine });
+  }
   return {
     ok: differences.length === 0,
     stage: differences.length ? "verify" : "done",

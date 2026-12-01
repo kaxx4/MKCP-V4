@@ -392,6 +392,18 @@ test('P2.8: the agent beat passes its offline suite (server/scripts/test-agent-b
   }
 });
 
+// ── P2.7: a pushed voucher shows at once (the read-back written into the mirror, behind PUSH_MIRROR_NOW), no extra Tally request ──
+test('P2.7: the push-to-mirror hook passes its offline suite (server/scripts/test-push-mirror.ts)', () => {
+  const tsx = join('server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  assert(existsSync(tsx), 'server/node_modules is missing - run: cd server && npm ci');
+  try {
+    execSync(`node "${tsx}" server/scripts/test-push-mirror.ts`, { stdio: 'pipe' });
+  } catch (e) {
+    const out = (e.stdout?.toString() ?? '').split(String.fromCharCode(10)).filter((l) => /FAIL|passed,/.test(l)).join(String.fromCharCode(10));
+    throw new Error('push mirror suite failed: ' + (out || e.message));
+  }
+});
+
 // ── Results ────────────────────────────────────────────────────────────────
 console.log(`\n${YELLOW}═══════════════════════════════════════${RESET}`);
 console.log(` Results: ${GREEN}${passed} passed${RESET}  ${RED}${failed} failed${RESET}`);

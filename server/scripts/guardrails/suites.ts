@@ -41,6 +41,8 @@ export const OFFLINE: string[][] = [
   ["test-change-watcher.ts"], ["test-alter-id-read.ts"],
   // P2.8 (1-Dec-2026): the office PC's beat on the lease write; Tally yes/no from the transport; no extra request. Pure, a loopback stand-in for the port.
   ["test-agent-beat.ts"],
+  // P2.7 (1-Dec-2026): a pushed voucher is written into the mirror at once, from the read-back; PUSH_MIRROR_NOW=off by default. Pure, a loopback stand-in for the port.
+  ["test-push-mirror.ts"],
 ];
 export const LIVE: string[][] = [
   ["test-push-guard.ts", "--live", "--push"], ["test-edge-cases.ts"], ["test-push-fidelity-sandbox.ts", "--push"],

@@ -23,6 +23,13 @@ const xmlParser = new XMLParser({
   },
 });
 
+/**
+ * P2.7: the same parse every read goes through, for a body that is already in hand (safePush's read-back). Sends nothing.
+ */
+export function parseTallyBody(body: string): any {
+  return xmlParser.parse(body);
+}
+
 const ARRAY_TAGS = new Set([
   "TALLYMESSAGE", "VOUCHER", "LEDGER", "STOCKITEM", "STOCKGROUP", "UNIT", "COMPANY", "GODOWN", "COSTCENTRE",
   "ALLLEDGERENTRIES", "LEDGERENTRIES", "ALLINVENTORYENTRIES", "INVENTORYENTRIES",

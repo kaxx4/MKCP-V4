@@ -30,6 +30,14 @@
  *     mirrors run their own timed scans, exactly as before; they go back to being driven by it only when reads succeed again. So a
  *     counter that Tally will not answer can never leave both mirrors waiting for a signal that does not come.
  *
+ * ── Our own pushes (P2.7) ─────────────────────────────────────────────────
+ * A voucher this agent pushed is written into the old mirror straight after safePush reads it back (pushMirror.ts). Its counter move would
+ * then be scanned a second time for nothing. `nudge()` is how the push tells the watcher: it holds the next scan while that write is in
+ * flight, and when the write worked and the whole move since the last scan is covered by pushes of ours (counted: one voucher created,
+ * one step of the counter), the watcher does not ask the OLD mirror for a scan. Every doubt falls to the scan: a failed write, a move bigger
+ * than our writes, a counter that went backwards, a credit older than `OWN_WRITE_TTL_MS`, a scan already asked since the push. The ERP mirror
+ * loop is still kicked (nothing writes erp_mirror_rows from a push, so its scan is the first, not the second).
+ *
  * Masters are NOT watched here: AltMstId has not been proved (see tallyCounters.ts), so `RealtimeSync` keeps its own cheap per-tick masters poll.
  *
  * ── What it cannot see ────────────────────────────────────────────────────
@@ -41,6 +49,11 @@ import { sameCompany, type TallyCounters } from "./tallyCounters.js";
 
 /** Which side of the books to scan. The watcher only ever asks for vouchers; a person's Sync now asks for both. */
 export type Side = "vouchers" | "masters" | "both";
+
+/** P2.7: the longest a scan is held back while a push of ours is being written to the mirror (above the write's own 8 s cap). */
+export const OWN_WRITE_HOLD_MS = 12_000;
+/** P2.7: how long a finished write of ours may wait for its counter move to be seen. A credit older than this is dropped, never used. */
+export const OWN_WRITE_TTL_MS = 20_000;
 
 /** True only when CHANGE_WATCHER=on. Read when the agent starts, never at import. Default off until gate G5 is proved on the dummy. */
 export function changeWatcherOn(env: Record<string, string | undefined> = process.env): boolean {
@@ -119,6 +132,8 @@ export interface WatcherStatus {
   skipped: { busy: number; idle: number };
   /** Scans asked for. */
   triggers: number;
+  /** P2.7: moves that were only our own pushes, already written to the old mirror: no scan of the old mirror was asked for. */
+  absorbed: number;
   /** A scan waiting for the quiet time, or null. */
   pending: { fireInMs: number } | null;
 }
@@ -126,7 +141,7 @@ export interface WatcherStatus {
 export class ChangeWatcher {
   readonly status: WatcherStatus = {
     running: false, healthy: false, fellBackAt: null, fallbacks: 0, polls: 0, lastReadAt: null, lastError: null, fails: 0, counters: null,
-    skipped: { busy: 0, idle: 0 }, triggers: 0, pending: null,
+    skipped: { busy: 0, idle: 0 }, triggers: 0, absorbed: 0, pending: null,
   };
   private pollTimer: unknown = null;
   private fireTimer: unknown = null;
@@ -137,6 +152,12 @@ export class ChangeWatcher {
   private fireAt = 0;
   private reading = false;
   private failingSince: number | null = null;
+  /** P2.7: pushes of ours, noted by nudge(). `writing` holds the next scan; `written` may cover a move of the counter. */
+  private own: { at: number; state: "writing" | "written" }[] = [];
+  /** P2.7: the sum of the steps up the counter has made since the last scan was asked for, and whether any move was not a plain step up. */
+  private movedBy = 0;
+  private oddMove = false;
+  private lastTriggerAt = -Infinity;
 
   constructor(private deps: WatcherDeps, private o: WatcherOptions = watcherOptions()) {}
 
@@ -166,7 +187,34 @@ export class ChangeWatcher {
     this.clear(this.fireTimer); this.fireTimer = null;
     this.status.pending = null;
     this.moved = false;
+    this.movedBy = 0; this.oddMove = false; this.own = [];
     this.setHealthy(false);
+  }
+
+  /**
+   * P2.7: a push of ours has been read back and is being written into the old mirror. Call it BEFORE the write; the returned function says
+   * how the write went (true: it landed). Until it is called, and for at most `OWN_WRITE_HOLD_MS`, no scan is asked for, so a scan cannot
+   * be skipped on the strength of a write that is still on its way and then lost. Written (true): the counter's move for this push is
+   * ours, and if it is the only move since the last scan the old mirror is not scanned for it. Failed (false): nothing is credited, the
+   * scan goes ahead as it always did. `at` is when the push finished; a scan asked for since then already covered the voucher, so the
+   * push is not counted. A stopped watcher takes no notes. Never throws.
+   */
+  nudge(at: number = this.now()): (ok: boolean) => void {
+    if (!this.status.running || at <= this.lastTriggerAt) return () => {};
+    const note: { at: number; state: "writing" | "written" } = { at, state: "writing" };
+    this.own.push(note);
+    return (ok: boolean) => {
+      if (!this.own.includes(note)) return;                    // already dropped (a scan, a stop, or too old)
+      if (!ok) { this.own = this.own.filter((o) => o !== note); return; }
+      note.state = "written";
+    };
+  }
+
+  /** Notes that can still count: not older than the hold (writing) or the TTL (written). Drops the rest. */
+  private liveOwn(): { at: number; state: "writing" | "written" }[] {
+    const t = this.now();
+    this.own = this.own.filter((o) => t - o.at < (o.state === "writing" ? OWN_WRITE_HOLD_MS : OWN_WRITE_TTL_MS));
+    return this.own;
   }
 
   private setHealthy(h: boolean): void {
@@ -214,6 +262,7 @@ export class ChangeWatcher {
     }
     if (v !== this.last) {
       const t = this.now();
+      if (v > this.last) this.movedBy += v - this.last; else this.oddMove = true;   // P2.7: a counter that went back is never read as ours
       if (!this.moved) this.firstMoveAt = t;
       this.lastMoveAt = t;
       this.moved = true;
@@ -257,6 +306,7 @@ export class ChangeWatcher {
     if (!this.status.running || !this.moved) return;
     const again = (ms: number) => { this.fireTimer = this.set(() => void this.fire(), ms); };
     if (this.deps.busy()) { again(this.o.busyRetryMs); return; }   // the scan, when it runs, covers everything above the cursor, this move included
+    if (this.liveOwn().some((o) => o.state === "writing")) { again(this.o.busyRetryMs); return; }   // P2.7: a push of ours is being written to the mirror
     const lastBefore = this.lastMoveAt;
     const r = await this.pollOnce();
     if (!this.status.running) return;
@@ -269,8 +319,19 @@ export class ChangeWatcher {
     this.moved = false;
     this.status.pending = null;
     this.status.triggers++;
-    this.log(`quiet for ${this.o.debounceMs} ms (or ${this.o.capMs} ms of edits): one scan asked for`);
-    try { this.deps.nudge("vouchers"); } catch (e) { this.log(`nudge failed: ${(e as Error).message}`); }
+    /* P2.7: is the whole move ours, and already written to the old mirror? Counted, not guessed: every written push is one step of the counter. */
+    const written = this.liveOwn().filter((o) => o.state === "written").length;
+    const ownOnly = !this.oddMove && this.movedBy > 0 && written >= this.movedBy;
+    this.movedBy = 0; this.oddMove = false;
+    this.lastTriggerAt = this.now();
+    this.own = [];                                                // a scan asked for now covers every push finished before it
+    if (ownOnly) {
+      this.status.absorbed++;
+      this.log("the move was our own push, already written to the mirror: no voucher scan of the old mirror asked for");
+    } else {
+      this.log(`quiet for ${this.o.debounceMs} ms (or ${this.o.capMs} ms of edits): one scan asked for`);
+      try { this.deps.nudge("vouchers"); } catch (e) { this.log(`nudge failed: ${(e as Error).message}`); }
+    }
     if (this.deps.kickMirror) { try { this.deps.kickMirror(); } catch (e) { this.log(`mirror kick failed: ${(e as Error).message}`); } }
   }
 }
