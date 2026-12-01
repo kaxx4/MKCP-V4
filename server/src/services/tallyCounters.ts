@@ -19,9 +19,10 @@ import { escapeXml as escXml, decodeXmlEntities } from "./xml.js";
 const num = (s: string | undefined) => { const n = parseInt(String(s ?? "").replace(/[^\d-]/g, ""), 10); return Number.isFinite(n) ? n : null; };
 
 /**
- * What one read of the company object gave. `vouchers` is AltVchId: it moves on any voucher create or edit (a deletion moves nothing; P2.2
- * finds deletions). `name` is the company the reply is about. `null` means the reply did not carry it (never asked, or Tally answered
- * nothing), a different fact from zero (G7).
+ * What one read of the company object gave. `vouchers` is AltVchId: it moves on any voucher create or edit, and on a DELETE too (dummy run,
+ * 1-Dec-2026: a Create moves it by exactly 1 (4 of 4), an Alter by 1, a Delete by 2). The step is not a count of vouchers; it says "something
+ * moved", and P2.2's list compare is what names a deleted voucher. `name` is the company the reply is about. `null` means the reply did not
+ * carry it (never asked, or Tally answered nothing), a different fact from zero (G7).
  */
 export interface TallyCounters { vouchers: number | null; name: string | null }
 
@@ -56,8 +57,13 @@ export async function probeMasterCounter(tallyUrl: string, company: string, time
   return scope === null ? null : num(/<ALTMSTID[^>]*>([^<]*)<\/ALTMSTID>/.exec(scope)?.[1]);
 }
 
-/** Ceiling for one counter read. A healthy read takes 7 to 11 ms (29-Nov-2026 probe); ten seconds means Tally is stuck. */
-export const COUNTER_READ_TIMEOUT_MS = 10_000;
+/**
+ * Ceiling for one counter read. An idle Tally answers in 7 to 19 ms (29-Nov and 1-Dec-2026 probes; the first read of a run, 400 ms, includes the
+ * transport's company-list check). But Tally has one thread: when a person is working in it, or it is busy with a request this agent does not
+ * track, a read waits its turn, and voucher reads on the dummy take 7 to 24 s (1-Dec-2026). Ten seconds fired falsely (a read queued behind a
+ * 23 s read-back timed out), so the ceiling is 30 s, the status check's own. A read that waits and then answers is a good read, never a failure.
+ */
+export const COUNTER_READ_TIMEOUT_MS = 30_000;
 
 /**
  * One read of the counter. Throws when Tally does not answer, so a caller can tell "no answer" from "no change".

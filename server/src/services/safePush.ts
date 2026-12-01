@@ -15,7 +15,7 @@ import { loadMasters, gstRateFor, hsnFor, type TallyMasters } from "./tallyMaste
 import { guardVoucher, isInwardSupply, partyIsOverwritten, type GuardContext } from "./pushGuard.js";
 import { loadOpenBills } from "./billSettlement.js";
 import { nextFreeNumber, takenNumbers } from "./voucherNumbering.js";
-import { withTally } from "./tallyGate.js";
+import { withTally, withTallyHold } from "./tallyGate.js";
 import { supabaseClient } from "./supabaseClient.js";
 import { financialYearOf } from "./remoteId.js";
 import type { VoucherPayload, PushResult } from "../types.js";
@@ -375,12 +375,29 @@ export function pickByMoney(vouchers: string[], payload: VoucherPayload): string
   return byMoney.length === 1 ? byMoney[0] : undefined;
 }
 
-export async function safePush(
+/**
+ * A push is ONE held stretch of Tally (dummy run, 1-Dec-2026): the masters read, the Agst Ref bills read, the import, the read-back and any
+ * list of taken numbers all happen inside one `withTallyHold`, so no background reader (the change watcher, the old mirror's polls, a scan)
+ * can put a request between them, and none is on the wire when the push starts. Called again from inside the stretch (the renumbered retry
+ * below, a bank plan's pushes), it simply runs: the hold is already ours.
+ */
+export function safePush(
   tallyUrl: string,
   company: string,
   payload: VoucherPayload,
   opts: { verify?: boolean } = {},
   /** Set only by the one recovery below, so it can never recurse twice. */
+  retriedWithoutNumber = false,
+): Promise<SafePushResult> {
+  return withTallyHold(tallyUrl, `push ${payload.voucherType} ${payload.voucherNumber ?? ""}`,
+    () => safePushHeld(tallyUrl, company, payload, opts, retriedWithoutNumber));
+}
+
+async function safePushHeld(
+  tallyUrl: string,
+  company: string,
+  payload: VoucherPayload,
+  opts: { verify?: boolean } = {},
   retriedWithoutNumber = false,
 ): Promise<SafePushResult> {
   const verify = opts.verify !== false;

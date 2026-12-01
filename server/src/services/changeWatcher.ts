@@ -13,7 +13,7 @@
  * an edit scanned within 6 s, an idle hour with no blind scan) it ships dark, and today's timed scans are exactly what runs.
  *
  * ── What it does ──────────────────────────────────────────────────────────
- *  1. Every `pollMs` (3 s) it reads the counter with `readCounters()` (tallyCounters.ts: the status check's own proven request, 10 s
+ *  1. Every `pollMs` (3 s) it reads the counter with `readCounters()` (tallyCounters.ts: the status check's own proven request, 30 s
  *     timeout). The first good read is the baseline and triggers nothing.
  *  2. A counter that differs from the last one is a move. Moves are batched: the watcher waits `debounceMs` (3 s) after the LAST move
  *     (each further move restarts the wait), but never longer than `capMs` (15 s) after the FIRST, then asks for ONE scan:
@@ -33,11 +33,20 @@
  * Masters are NOT watched here: AltMstId has not been proved (see tallyCounters.ts), so `RealtimeSync` keeps its own cheap per-tick masters poll.
  *
  * ── What it cannot see ────────────────────────────────────────────────────
- * A deletion moves no counter (P2.2 finds those). The 30-minute safety tick in `RealtimeSync` and the nightly sync stay as the floor.
+ * A DELETE moves the counter too (dummy run, 1-Dec-2026: by 2, where a Create or an Alter moves it by 1), so the watcher sees a deletion as a move
+ * and asks for a scan. That scan finds no changed voucher (a deleted voucher has no AlterID left to find); naming and removing the deleted voucher
+ * from the mirror is P2.2's list compare, which this move also wakes. The 30-minute safety tick in `RealtimeSync` and the nightly sync stay as the floor.
+ *
+ * ── Slow Tally is not a broken Tally (dummy run, 1-Dec-2026) ─────────────
+ * Voucher reads there take 7 to 24 s and the change check 7 to 18 s, 2 to 4 times slower than assumed. So: the counter read waits up to 30 s;
+ * every request of the watcher gives way to a push (it waits, it does not fail: tallyBusy.ts `runAsBackground`); and a read that TIMES OUT is
+ * "slow", not "broken": a run of nothing but timeouts falls back only after three times the usual 5 minutes (a Tally that is busy but answering
+ * must not flip the mirrors to blind scans), while a run with real errors (no counter in the reply, another company, a refusal) falls back after 5.
  *
  * Reads only. Never sends a write, never sends a type or method that statusRoutine has not already proved against Tally.
  */
 import { sameCompany, type TallyCounters } from "./tallyCounters.js";
+import { runAsBackground } from "./tallyBusy.js";
 
 /** Which side of the books to scan. The watcher only ever asks for vouchers; a person's Sync now asks for both. */
 export type Side = "vouchers" | "masters" | "both";
@@ -60,6 +69,8 @@ export interface WatcherOptions {
   busyRetryMs: number;
   /** How long reads may keep failing before the mirrors are handed back to their own timers. */
   fallbackMs: number;
+  /** The same, when every failure in the run was a timeout (Tally slow, not wrong). Default: three times `fallbackMs`. */
+  slowFallbackMs?: number;
 }
 
 export function watcherOptions(env: Record<string, string | undefined> = process.env): WatcherOptions {
@@ -71,7 +82,13 @@ export function watcherOptions(env: Record<string, string | undefined> = process
     backoffMaxMs: 60_000,
     busyRetryMs: 1_000,
     fallbackMs: n(env.CHANGE_WATCHER_FALLBACK_MS, 5 * 60_000, 1_000),
+    slowFallbackMs: n(env.CHANGE_WATCHER_SLOW_FALLBACK_MS, 15 * 60_000, 1_000),
   };
+}
+
+/** True when a read failed by running out of time (tally.ts: "Tally timeout: ..." or "Tally hard timeout: ..."): Tally slow or busy, not wrong. */
+export function isTimeout(e: unknown): boolean {
+  return /Tally (hard )?timeout/i.test(String((e as Error)?.message ?? e));
 }
 
 /** The wait before the next read after `fails` failures in a row: the poll gap, doubling each time, never past `maxMs` (3, 6, 12, 24, 48, 60 s). Pure. */
@@ -115,6 +132,8 @@ export interface WatcherStatus {
   lastError: string | null;
   /** Failed reads in a row. */
   fails: number;
+  /** Timed-out reads (Tally slow) since the agent started. A timeout is a failed read for the back-off, but not for the fall back (see the header). */
+  slowReads: number;
   counters: TallyCounters | null;
   skipped: { busy: number; idle: number };
   /** Scans asked for. */
@@ -125,7 +144,7 @@ export interface WatcherStatus {
 
 export class ChangeWatcher {
   readonly status: WatcherStatus = {
-    running: false, healthy: false, fellBackAt: null, fallbacks: 0, polls: 0, lastReadAt: null, lastError: null, fails: 0, counters: null,
+    running: false, healthy: false, fellBackAt: null, fallbacks: 0, polls: 0, lastReadAt: null, lastError: null, fails: 0, slowReads: 0, counters: null,
     skipped: { busy: 0, idle: 0 }, triggers: 0, pending: null,
   };
   private pollTimer: unknown = null;
@@ -137,6 +156,8 @@ export class ChangeWatcher {
   private fireAt = 0;
   private reading = false;
   private failingSince: number | null = null;
+  /** True while every failure in the current run was a timeout. */
+  private onlySlow = true;
 
   constructor(private deps: WatcherDeps, private o: WatcherOptions = watcherOptions()) {}
 
@@ -191,12 +212,12 @@ export class ChangeWatcher {
     this.status.polls++;
     let cur: TallyCounters;
     try {
-      cur = await this.deps.read();
+      cur = await runAsBackground(() => this.deps.read());   // gives way to a push: waits, never fails because of one
       if (cur.vouchers === null) throw new Error("Tally's reply carried no voucher counter");
       const want = this.deps.expectName?.() ?? null;
       if (want && cur.name && !sameCompany(cur.name, want)) throw new Error(`Tally answered for another company ("${cur.name}", not "${want}"); not read as a change`);
     } catch (e) {
-      this.noteFailure((e as Error).message);
+      this.noteFailure((e as Error).message, isTimeout(e));
       return "error";
     } finally { this.reading = false; }
     if (this.status.fails > 0) this.log(`counter read is back after ${this.status.fails} failure(s)`);
@@ -224,13 +245,16 @@ export class ChangeWatcher {
     return "ok";
   }
 
-  private noteFailure(message: string): void {
+  private noteFailure(message: string, slow = false): void {
     this.status.fails++;
+    if (slow) this.status.slowReads++;
     this.status.lastError = message.slice(0, 200);
     const t = this.now();
-    if (this.failingSince === null) this.failingSince = t;
-    if (this.status.fails === 1) this.log(`counter read failed: ${this.status.lastError}; backing off, no scan asked for`);
-    if (this.status.healthy && t - this.failingSince >= this.o.fallbackMs) {
+    if (this.failingSince === null) { this.failingSince = t; this.onlySlow = true; }
+    if (!slow) this.onlySlow = false;
+    if (this.status.fails === 1) this.log(`counter read failed${slow ? " (too slow, Tally may be busy)" : ""}: ${this.status.lastError}; backing off, no scan asked for`);
+    const limit = this.onlySlow ? (this.o.slowFallbackMs ?? this.o.fallbackMs * 3) : this.o.fallbackMs;
+    if (this.status.healthy && t - this.failingSince >= limit) {
       this.status.fallbacks++;
       this.status.fellBackAt = new Date(t).toISOString();
       this.log(`counter reads have failed for ${Math.round((t - this.failingSince) / 1000)} s: falling back to the timed scans until they work again`);

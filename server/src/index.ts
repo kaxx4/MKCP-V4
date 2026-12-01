@@ -14,7 +14,7 @@ import { RealtimeSync } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
-import { beginTallyWork, endTallyWork, isTallyBusy } from "./services/tallyBusy.js";
+import { beginTallyWork, endTallyWork, isTallyBusy, isPushHeld, runAsBackground } from "./services/tallyBusy.js";
 import { startRefreshListener } from "./services/refreshListener.js";
 import { startReportRunner } from "./services/reportRunner.js";
 import { startNightlySync } from "./services/nightlySync.js";
@@ -139,7 +139,8 @@ function syncGuard(req: express.Request, res: express.Response, next: express.Ne
   const release = () => { if (released) return; released = true; activeSyncs.delete(lockKey); endTallyWork(); };
   res.on("finish", release);
   res.on("close", release);
-  next();
+  // A pull sync (nightly, scheduled, price and GST, a person's Sync now) is background work: its requests give way to a push (tallyBusy.ts).
+  runAsBackground(() => next());
 }
 
 // ── Root — Live log viewer ─────────────────────────────────────────────────────
@@ -750,7 +751,7 @@ function startChangeWatcher(): void {
     expectName: watchedCompany,
     nudge: (side) => realtime.nudge(side),
     kickMirror: () => primary?.nudgeMirror(),
-    busy: () => isTallyBusy() || realtime.isBusy() || !!primary?.isBusy(),
+    busy: () => isTallyBusy() || isPushHeld() || realtime.isBusy() || !!primary?.isBusy(),
     active: () => watchedCompany() !== null && (realtime.getStatus().running || primary !== null),
     onHealth: (ok) => { watcherHealthy = ok; applyWatcherHealth(); },
   });

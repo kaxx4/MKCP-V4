@@ -39,6 +39,8 @@ export const OFFLINE: string[][] = [
   ["test-postgrest-in-list.ts"],
   // P2.1 (1-Dec-2026): the change watcher drives the scans; CHANGE_WATCHER=off keeps today's timed ones. Pure, fake Tally and fake clock.
   ["test-change-watcher.ts"], ["test-alter-id-read.ts"],
+  // P2.1 dummy-run follow-up (1-Dec-2026): a push is one held stretch of Tally and every background reader waits for it. Pure, simulated Tally.
+  ["test-push-hold.ts"],
 ];
 export const LIVE: string[][] = [
   ["test-push-guard.ts", "--live", "--push"], ["test-edge-cases.ts"], ["test-push-fidelity-sandbox.ts", "--push"],
