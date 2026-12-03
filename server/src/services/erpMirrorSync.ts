@@ -86,7 +86,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { CollectionDef } from "../types.js";
 import { tallyPost } from "../tally.js";
 import { buildCollectionXml, buildChangedVoucherXml } from "./xmlBuilder.js";
-import { readVoucherList, ERP_MIRROR_MARK_DEF, assertParsedCollection, isoOf, type DayCheckVoucher } from "./tally/mirrorListRead.js";
+import { readVoucherList, ERP_MIRROR_MARK_DEF, assertParsedCollection, type DayCheckVoucher } from "./tally/mirrorListRead.js";
 /* The mark read and its list helpers live in tally/mirrorListRead.ts (a neutral, read-only module the deletion check also uses); re-exported so every importer of this file is unchanged. */
 export { ERP_MIRROR_MARK_DEF, assertParsedCollection };
 export type { DayCheckVoucher };
