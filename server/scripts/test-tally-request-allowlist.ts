@@ -30,12 +30,18 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import * as http from "node:http";
 import * as net from "node:net";
+import { guardScriptWrites } from "../src/services/scriptWriteGuard.js";
+import { installMock, uninstallMock } from "../src/services/tallyMock.js";
 
 // ── Purity: no Supabase, no Tally role switches, no sockets ───────────────────────
 process.env.MKCP_OFFLINE = "true";                 // supabaseClient() returns null
 for (const k of Object.keys(process.env)) {
   if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k)) delete process.env[k];
 }
+/* 3-Dec-2026: this file looks for Import patterns but sends nothing; the write gate (test-script-write-guard) is told so by a mock being installed while it is called. The role stays untouched (a sandbox role would add the practice-company refusal to every request). */
+installMock(async () => "");
+guardScriptWrites("test-tally-request-allowlist");
+uninstallMock();
 const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
 const refuseSocket = (): never => { throw new Error(REAL_SOCKET_ERROR); };
 (http as any).request = refuseSocket;

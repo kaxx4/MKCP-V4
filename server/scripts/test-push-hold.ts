@@ -24,12 +24,14 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as http from "node:http";
 import * as net from "node:net";
+import { guardScriptWrites } from "../src/services/scriptWriteGuard.js";
 
 process.env.MKCP_OFFLINE = "true";
 for (const k of Object.keys(process.env)) {
   if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k) || k === "CHANGE_WATCHER") delete process.env[k];
 }
 process.env.MKCP_TALLY_ROLE = "sandbox";
+guardScriptWrites("test-push-hold");   // 3-Dec-2026: it pushes through a simulated Tally only (sockets are refused above); the gate states that
 const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
 const refuseSocket = (): never => { throw new Error(REAL_SOCKET_ERROR); };
 (http as any).request = refuseSocket;
