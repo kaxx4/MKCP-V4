@@ -40,6 +40,7 @@ import { loadMasters, type TallyMasters } from "./tallyMasters.js";
 import { takenNumbersOrThrow, takenVouchersOrThrow, assertCollectionReply } from "./voucherNumbering.js";
 import { endStateProof, type FoundVoucher } from "./endState.js";
 import { seriesDefaultFor, isPartyKeyedType, numberTakenBy, type TakenVoucher } from "./voucherSeries.js";
+import { documentNumberHeld, numberHeldWords, numberedByUs } from "./documentIdentity.js";
 import { setRecordedFiledThrough } from "./pushGuard.js";
 import { resolveTarget, targetOf, loadedProblem, type CompanyYear } from "./companyYears.js";
 import { HEALTH_XML } from "../tally.js";
@@ -633,15 +634,22 @@ export class ErpJobAgent {
     const p = job.payload;
     const number = String(p.voucherNumber ?? "").trim();
     if (!this.o.taken || (p.action ?? "Create") !== "Create" || !number) return null;
-    if (!seriesDefaultFor(p.voucherType) && !isPartyKeyedType(p.voucherType)) return null;
+    /* P1.3: a type the counter does not number and that is not party-keyed (a Delivery Note, a Sales Order Note, a Credit Note...) is checked too, by
+       number, type and year for any party (documentIdentity.ts). The 526/QUOTE-26-27 incident was exactly this: a Create on a number Tally held. */
+    const byCounterOrParty = Boolean(seriesDefaultFor(p.voucherType)) || isPartyKeyedType(p.voucherType);
+    /* Who numbers the type decides what "taken" means: a type we number (Delivery Note, Sales Order, Sales Order Note, Purchase Order) is taken by its
+       number alone, for any party; a type the other side numbers (Credit Note, Receipt Note, Rejections, Job Work...) only by the same party. */
+    const ours = numberedByUs(p.voucherType);
     let list: Array<string | TakenVoucher>;
     try {
-      list = await this.o.taken(company, p.voucherType);
+      /* Read fresh for every job: no list is kept between jobs (second review, item 4), so another machine's voucher or an earlier job in this run is always seen. */
+      list = [...(await this.o.taken(company, p.voucherType))];
     } catch (e) {
       return { taken: false, reason: `Not sent: Tally's ${p.voucherType} numbers could not be read to check ${number} is free (${(e as Error).message}). Nothing is in the books; send it again when Tally answers.` };
     }
-    const hit = numberTakenBy(p, list);
+    const hit = byCounterOrParty ? numberTakenBy(p, list) : documentNumberHeld(p, list, { sameParty: !ours });
     if (hit === null) return null;
+    if (!byCounterOrParty) return { taken: true, reason: numberHeldWords(p, hit, !ours) };
     return { taken: true, reason: isPartyKeyedType(p.voucherType)
       ? `Not sent: ${p.voucherType} bill ${number} from ${p.partyLedgerName} is already in Tally this year (as ${hit}). Nothing is in the books from this job.`
       : `Not sent: ${p.voucherType} number ${number} is already used in Tally (as ${hit}). Pushing it would overwrite that voucher. Nothing is in the books from this job.` };
@@ -886,7 +894,7 @@ export function tallySeams(tallyUrl: string, post: (url: string, xml: string, ti
     find: (company: string, p: VoucherPayload) => withTallyHold(tallyUrl, "queue find", () => findInTally((xml) => post(tallyUrl, xml), company, p)),
     stamp: (company: string, p: VoucherPayload, masterId: string) => withTallyHold(tallyUrl, "queue stamp", () => alterIdAfterPush((xml, t) => post(tallyUrl, xml, t), company, p, masterId)),
     /* Party-keyed types read the party and date too; counter types the numbers only. */
-    taken: (company: string, voucherType: string): Promise<Array<string | TakenVoucher>> => withTallyHold<Array<string | TakenVoucher>>(tallyUrl, "queue numbers", () => isPartyKeyedType(voucherType)
+    taken: (company: string, voucherType: string): Promise<Array<string | TakenVoucher>> => withTallyHold<Array<string | TakenVoucher>>(tallyUrl, "queue numbers", () => isPartyKeyedType(voucherType) || !seriesDefaultFor(voucherType)
       ? takenVouchersOrThrow(tallyUrl, company, voucherType, (u, x) => post(u, x))
       : takenNumbersOrThrow(tallyUrl, company, voucherType, (u, x) => post(u, x))),
     /* F17: a company other than the agent's own is only sent to when Tally has it open under the recorded GUID. One company-list read. */
