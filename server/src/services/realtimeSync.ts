@@ -145,6 +145,8 @@ export class RealtimeSync {
   private retryNext: Pending = { vouchers: false };
   private lastVoucherScanAt = 0;
   private kickTimer: NodeJS.Timeout | null = null;
+  /** P2.2: told after a voucher scan that a counter move or a nudge asked for has finished without error (watched mode only), so the deletion check can follow it. */
+  private onTriggeredScan: (() => void) | null = null;
   /** The tick on which the next voucher check is due, and how many checks in a row found nothing. */
   private nextVoucherTick = 0;
   private idleVoucherChecks = 0;
@@ -175,6 +177,9 @@ export class RealtimeSync {
     this.watched = on;
     if (!on) { this.pending = { vouchers: false }; this.retryNext = { vouchers: false }; this.clearKick(); }
   }
+
+  /** P2.2: the deletion check asks to be told when a triggered voucher scan has finished. Null removes it. Never called in timed mode. */
+  setScanListener(fn: (() => void) | null): void { this.onTriggeredScan = fn; }
 
   private clearKick(): void { if (this.kickTimer) clearTimeout(this.kickTimer); this.kickTimer = null; }
   private scheduleKick(ms: number): void {
@@ -281,6 +286,7 @@ export class RealtimeSync {
        passed. Timed mode leaves all of this false and runs the schedule below, as it always did. */
     let asked: Pending = { vouchers: false };
     let safetyVouchers = false;
+    let triggeredScanDone = false;
     if (this.watched) {
       asked = { vouchers: this.pending.vouchers || this.retryNext.vouchers };
       this.pending = { vouchers: false };
@@ -350,6 +356,7 @@ export class RealtimeSync {
         }
       }
       this.status.lastError = null;
+      triggeredScanDone = asked.vouchers;
     } catch (e) {
       this.status.lastError = (e as Error).message;
       console.warn(`[realtime] tick failed: ${this.status.lastError}`);
@@ -359,6 +366,11 @@ export class RealtimeSync {
       this.inFlight = false;
       // A nudge that arrived while this scan ran is waiting: run it soon, not at the next 30 s tick.
       if (this.watched && this.pending.vouchers) this.scheduleKick(KICK_RETRY_MS);
+      // P2.2: the deletion check follows a triggered scan (a deletion moves the counter by 2, so the watcher scans for it and this is the earliest it can be named).
+      if (triggeredScanDone && this.watched && this.onTriggeredScan) {
+        const fn = this.onTriggeredScan;
+        queueMicrotask(() => { try { fn(); } catch (e) { console.warn(`[realtime] scan listener failed: ${(e as Error).message}`); } });
+      }
     }
   }
 }

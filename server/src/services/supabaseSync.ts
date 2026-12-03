@@ -17,6 +17,15 @@ import {
 } from "./mirrorSignal.js";
 import { diffMasterRows, sumChanged, withFreshnessStamp, mapLimit } from "./masterDiff.js";
 
+/**
+ * The shape of a real Tally GUID: hex groups joined by hyphens, at least two groups, long enough that a short coded name cannot pass by accident.
+ * The one definition (G1): `hasRealGuid` and the deletion check (P2.2) both use it. A row keyed any other way (`safeGuid`'s "Company|type|date|number|party"
+ * fallback, a Day Book row) can never match a voucher list from Tally, so it is never evidence of a deletion.
+ */
+export function isRealGuidShape(g: unknown): boolean {
+  return typeof g === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]+$/i.test(g.trim());
+}
+
 /** Length of an entry array as stored or mapped; anything else is 0. */
 function entryCount(v: unknown): number {
   return Array.isArray(v) ? v.length : 0;
@@ -927,7 +936,9 @@ export class SupabaseSync {
   private async deleteVoucherOrphansForDays(
     company: string,
     days: string[],
-    validGuids: string[]
+    validGuids: string[],
+    /** P2.2: the deletion check passes true. The operator override MKCP_ALLOW_BIG_PRUNE=1 is for a person's big cleanup and is never inherited by an automatic run. */
+    neverForce = false,
   ): Promise<{ deleted: number; guardTripped: boolean }> {
     if (!this.client) return { deleted: 0, guardTripped: false };
     // Days arrive as YYYYMMDD (chunk dates) — convert to ISO to match the stored
@@ -945,7 +956,7 @@ export class SupabaseSync {
           p_valid_guids: cleanGuids,
           // #117: explicit operator override, default OFF. Only an operator who has
           // checked the books sets MKCP_ALLOW_BIG_PRUNE=1 to let a big real cleanup through.
-          p_force: process.env.MKCP_ALLOW_BIG_PRUNE === "1",
+          p_force: neverForce ? false : process.env.MKCP_ALLOW_BIG_PRUNE === "1",
         });
         if (res.error && this.isTransient(res.error)) throw res.error; // postgrest returns fetch errors as {error}
         return res;
@@ -1130,6 +1141,106 @@ export class SupabaseSync {
       console.warn(`[Supabase] selective sync: mirror read threw (${e?.message || e}) — reading every day`);
       return null;
     }
+  }
+
+  /**
+   * P2.2: the mirror's own rows for these GUIDs, with what is needed to NAME each one (type, number, date, party) and its total.
+   * Null when it cannot answer; the caller then prunes nothing (a deletion nobody can name is not announced).
+   */
+  async mirrorVoucherDetails(company: string, guids: string[]): Promise<Array<Record<string, any>> | null> {
+    if (!this.client) return null;
+    const clean = (guids || []).filter((g): g is string => typeof g === "string" && g.length > 0);
+    const out: Array<Record<string, any>> = [];
+    try {
+      for (let i = 0; i < clean.length; i += 100) {
+        const chunk = clean.slice(i, i + 100);
+        const { data, error } = await this.withRetry("select mirror voucher details", async () => {
+          const res = await this.client!
+            .from("tally_vouchers")
+            .select("guid, voucher_type, voucher_number, date, party_ledger_name, ledger_entries, alter_id")
+            .eq("company", company)
+            .in("guid", chunk);
+          if (res.error && this.isTransient(res.error)) throw res.error;
+          return res;
+        });
+        if (error) { console.warn(`[Supabase] deletion check: mirror read failed (${error.message})`); return null; }
+        for (const r of data ?? []) out.push(r as any);
+      }
+      return out;
+    } catch (e: any) {
+      console.warn(`[Supabase] deletion check: mirror read threw (${e?.message || e})`);
+      return null;
+    }
+  }
+
+  /**
+   * P2.2: remove exactly these vouchers from the mirror because Tally no longer has them (deletionCheck.ts decided that; this only carries it out).
+   *
+   * It goes through the EXISTING per-day prune (`deleteVoucherOrphansForDays`: migration 019 with the mass-deletion guard of 026 and 047, so the
+   * guard's refusals stand here too; `p_force` is passed false EXPLICITLY, so MKCP_ALLOW_BIG_PRUNE=1 is never inherited by an automatic run), one day at
+   * a time. For each day the valid list is the mirror's own GUIDs on that day, read just now, MINUS the GUIDs being removed, so the database function
+   * can only delete what was named. Afterwards the named GUIDs are read again: only those really gone are reported removed, signalled
+   * (`op: "delete"`, after the commit) and listed in the change list (`erp_tally_change_events`, op deleted). It writes no `tally_sync_history` row on
+   * purpose: every open browser reloads on that row. Never throws; a day the guard refuses, or that cannot be read, is returned in `held` with its
+   * GUIDs and nothing on it is touched. A row whose key is not a real Tally GUID (the `Company|type|date|number|party` fallback) is never touched.
+   *
+   * KNOWN WEAKNESS, and how it is bounded: the existing function deletes every row of the day that is not in the valid list, so a row another writer
+   * puts on that day between the read of the day and the delete would go too. The caller holds the agent's busy flag for the whole run so the agent's
+   * own writers wait (the DeletionChecker's `hold`), and this method checks afterwards: any row that was in the day when read and is now gone without
+   * being named, or a deleted count above the named ones, is returned in `collateral` (the caller logs it loudly and re-reads that day from Tally
+   * at once, which puts the row back). The clean fix is an RPC that deletes by explicit GUID list (proposed in evidence/P2.2.md; needs the owner's yes).
+   */
+  async pruneDeletedVouchers(
+    company: string,
+    rows: ReadonlyArray<Record<string, any>>,
+  ): Promise<{ removed: string[]; held: Array<{ day: string; guids: string[]; why: string }>; collateral: Array<{ day: string; guids: string[]; extra: number }>; note: string }> {
+    const held: Array<{ day: string; guids: string[]; why: string }> = [];
+    const collateral: Array<{ day: string; guids: string[]; extra: number }> = [];
+    if (!this.client) return { removed: [], held, collateral, note: "no database client" };
+    const named = rows.filter((r) => isRealGuidShape(r?.guid) && typeof r?.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(r.date));
+    const byDay = new Map<string, Set<string>>();
+    for (const r of named) {
+      const day = String(r.date).slice(0, 10);
+      if (!byDay.has(day)) byDay.set(day, new Set());
+      byDay.get(day)!.add(r.guid);
+    }
+    for (const r of rows) if (!named.includes(r)) held.push({ day: String(r?.date ?? "?"), guids: [String(r?.guid ?? "")], why: "the mirror row's key is not a real Tally GUID, or it has no usable date; it is never removed on a list compare" });
+    for (const [day, gone] of byDay) {
+      const fresh = await this.mirrorDayRows(company, day, day);
+      if (!fresh) { held.push({ day, guids: [...gone], why: "the mirror's rows for the day could not be read" }); continue; }
+      const present = new Set(fresh.map((f) => String(f.guid)));
+      const targets = [...gone].filter((g) => present.has(g));
+      if (targets.length === 0) continue;                                    // already gone
+      const valid = [...present].filter((g) => !gone.has(g));
+      const r = await this.deleteVoucherOrphansForDays(company, [day.replace(/-/g, "")], valid, true);
+      if (r.guardTripped) { held.push({ day, guids: targets, why: "the mass-deletion guard refused it (a day losing too large a share of its rows); nothing was removed" }); continue; }
+      // Anything that left the day besides what was named is a row another writer put there after the read above (or one that vanished some other way).
+      const after = await this.mirrorDayRows(company, day, day);
+      const now = new Set((after ?? []).map((f) => String(f.guid)));
+      const vanished = after ? [...present].filter((g) => !gone.has(g) && !now.has(g)) : [];
+      const extra = Math.max(0, r.deleted - targets.length);
+      if (!after || vanished.length > 0 || extra > 0) {
+        collateral.push({ day, guids: vanished, extra });
+        console.error(`[Supabase] deletion check: COLLATERAL on ${day}: ${r.deleted} row(s) deleted for ${targets.length} named; ${vanished.length} other row(s) gone (${vanished.slice(0, 5).join(", ")}) ${after ? "" : "(the day could not be read again) "}- the day will be re-read from Tally at once`);
+      }
+    }
+    // What is really gone now.
+    const all = named.map((r) => r.guid as string);
+    const still = await this.mirrorVoucherDetails(company, all);
+    if (!still) return { removed: [], held, collateral, note: "removed rows could not be confirmed; not announced" };
+    const left = new Set(still.map((s) => String(s.guid)));
+    const removedRows = named.filter((r) => !left.has(r.guid));
+    const removed = removedRows.map((r) => r.guid as string);
+    for (const r of named) if (left.has(r.guid) && !held.some((h) => h.guids.includes(r.guid))) held.push({ day: String(r.date).slice(0, 10), guids: [r.guid], why: "still in the mirror after the prune" });
+    if (removed.length > 0) {
+      await this.cleanupOrphanEntries(company);
+      await this.writeChangeEvents(deletedEvents(company, removedRows));
+      const signal = await emitMirrorChanges(this.client, company, removedRows.map((r) => ({
+        table: "tally_vouchers", pk: String(r.guid), op: "delete" as const, version: typeof r.alter_id === "number" ? r.alter_id : null,
+      })));
+      console.log(`[Supabase] deletion check: ${removed.length} voucher(s) removed; ${signal.note}`);
+    }
+    return { removed, held, collateral, note: removed.length ? `${removed.length} removed` : "nothing removed" };
   }
 
   /** The mirror rows on these days (YYYYMMDD) that the pull did not bring back: what the per-day prune will remove. Null when it
@@ -1417,7 +1528,7 @@ export class SupabaseSync {
     if (!g) return false;
     // Hex-and-hyphen only, at least two groups, and long enough that a short
     // coded item name cannot pass by accident.
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]+$/i.test(g)) return false;
+    if (!isRealGuidShape(g)) return false;
     // Belt and braces: never accept the canonical id, whatever its shape.
     const name = (m?.name || "").trim();
     return !(name && g.toUpperCase() === name.toUpperCase());

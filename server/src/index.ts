@@ -14,6 +14,7 @@ import { RealtimeSync } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { setBeatCounterSource } from "./services/agentBeat.js";
 import { pushMirrorOn, setPushMirror, pushMirrorDrain } from "./services/pushMirror.js";
+import { DeletionChecker, deletionCheckMode, realDeletionDeps, runDeletionCheck } from "./services/deletionCheck.js";
 import { readCounters } from "./services/statusRoutine.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy, isPushHeld, runAsBackground } from "./services/tallyBusy.js";
@@ -796,6 +797,38 @@ process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is en
 
 
 /**
+ * P2.2: the deletion check (OFF unless DELETION_CHECK=on). A deletion moves the counter by 2 but Tally cannot name what went, so it is found by comparing Tally's trimmed voucher list with
+ * the old mirror's rows (deletionCheck.ts). It runs right after a counter-triggered scan (the realtime scan listener, only while the watcher is
+ * healthy), every 5 minutes in office hours, and after the nightly sync; never while anything else holds Tally; one at a time.
+ */
+let deletion: DeletionChecker | null = null;
+function startDeletionCheck(): void {
+  if (deletion) return;
+  const mode = deletionCheckMode();
+  if (mode === "off") { console.log("[deletion] DELETION_CHECK is not on: deletions wait for the nightly sync, exactly as before"); return; }
+  if (mode === "dryrun") console.log("[deletion] DELETION_CHECK=dryrun: it will find and log what it WOULD remove, and remove nothing");
+  const company = () => realtime.getStatus().company;
+  /* The one-day read the old mirror already has (syncVouchersOnly, daily): used only when a prune took a row it was not asked to, so that day comes back at once. */
+  const rereadDay = async (co: string, day: string) => { const d = day.replace(/-/g, ""); await orchestrator.syncVouchersOnly(co, d, d, "daily"); };
+  const deps = realDeletionDeps(TALLY, supabaseSync, company, undefined, rereadDay);
+  deletion = new DeletionChecker({
+    run: () => runDeletionCheck(deps, undefined, mode),
+    /* Held for the whole run, the same flag a push and a person's sync respect: the old mirror scans, the watcher's reads and the push agent wait for it. */
+    hold: { begin: beginTallyWork, end: endTallyWork },
+    busy: () => isTallyBusy() || isPushHeld() || realtime.isBusy() || !!primary?.isBusy(),
+    active: () => company() !== null && realtime.getStatus().running && supabaseSync.getClient() !== null,
+  });
+  realtime.setScanListener(() => deletion?.request("scan"));
+  deletion.start();
+}
+function stopDeletionCheck(): void {
+  realtime.setScanListener(null);
+  deletion?.stop();
+  deletion = null;
+}
+process.on("exit", () => { try { deletion?.stop(); } catch { /* the process is ending */ } });
+
+/**
  * D-M.286: the office PC provisions itself (officeProvision.ts) and reports its own preflight (primaryPreflight.ts). Both are OFF on a sandbox and
  * whenever MKCP_PRIMARY_MODE is explicitly off. Nobody types anything on the office PC: if the primary mode is not on yet, the agent proves it is the
  * office PC (the company open in Tally carries the office GUID), writes its own settings into the app's .env, stops the old push agent and starts the
@@ -856,7 +889,7 @@ const httpServer = app.listen(PORT, BIND_HOST, () => {
   // Say which machine this is before anything writes. Two machines share one
   // Supabase mirror and the company name cannot tell them apart.
   announceRole();
-  startNightlySync(PORT, company);
+  startNightlySync(PORT, company, { afterRun: () => deletion?.request("nightly") });
   // The recurring quick syncs, which used to run only while the Electron window
   // was open — see scheduledSyncs.ts.
   startScheduledSyncs(PORT, company);
@@ -878,6 +911,7 @@ const httpServer = app.listen(PORT, BIND_HOST, () => {
   startOfficeBoot();
   startChangeWatcher();
   startPushMirror();
+  startDeletionCheck();
 });
 
 httpServer.on('error', (err: NodeJS.ErrnoException) => {
@@ -1213,15 +1247,17 @@ app.post("/api/realtime/nudge", (_req, res) => {
   realtime.nudge();
   res.json(realtime.getStatus());
 });
-app.get("/api/realtime/status", (_req, res) => res.json({ ...realtime.getStatus(), watcher: watcher ? watcher.status : null }));
+app.get("/api/realtime/status", (_req, res) => res.json({ ...realtime.getStatus(), watcher: watcher ? watcher.status : null, deletion: deletion ? deletion.status : null }));
 
 app.post("/api/realtime/start", async (_req, res) => {
   await realtime.start();
   startChangeWatcher();                      // only when CHANGE_WATCHER=on; no-op if already running
+  startDeletionCheck();                      // only when DELETION_CHECK=on; no-op if already running
   res.json(realtime.getStatus());
 });
 
 app.post("/api/realtime/stop", async (_req, res) => {
+  stopDeletionCheck();
   stopChangeWatcher();
   await pushMirrorDrain(3_000);              // P2.7: a pushed voucher's write already on the wire gets a moment to finish (returns at once when none)
   realtime.stop();

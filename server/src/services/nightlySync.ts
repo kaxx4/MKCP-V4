@@ -54,7 +54,7 @@ export function shouldRunNow(now: Date, lastRunDate: string, hour: number): bool
  *
  * Call once from index.ts inside the app.listen callback.
  */
-export function startNightlySync(localPort: number, fallbackCompany: string): void {
+export function startNightlySync(localPort: number, fallbackCompany: string, hooks: { afterRun?: () => void } = {}): void {
   if (started) return;
   if ((process.env.NIGHTLY_SYNC_ENABLED ?? "true").toLowerCase() === "false") {
     console.log("🌙 [NIGHTLY] Disabled (NIGHTLY_SYNC_ENABLED=false)");
@@ -147,6 +147,7 @@ export function startNightlySync(localPort: number, fallbackCompany: string): vo
                   `${s.ledgers ?? 0} ledgers in ${s.elapsedSeconds ?? "?"}s`
               : "🌙 [NIGHTLY] ✓ Completed"
           );
+          try { hooks.afterRun?.(); } catch (e: any) { console.warn(`🌙 [NIGHTLY] after-run hook failed: ${e?.message ?? e}`); }   // P2.2: the deletion check follows the full sync
           return true;
         }
       } else if (resp.status === 409) {
