@@ -31,6 +31,7 @@ for (const k of Object.keys(process.env)) {
   if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k) || k === "CHANGE_WATCHER") delete process.env[k];
 }
 process.env.MKCP_TALLY_ROLE = "sandbox";
+process.env.PUSH_HOLD = "on";   // sections 1 to 6 test the hold itself; section 7 flips the switch off and proves the old behaviour (PUSH_HOLD is off by default)
 guardScriptWrites("test-push-hold");   // 3-Dec-2026: it pushes through a simulated Tally only (sockets are refused above); the gate states that
 const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
 const refuseSocket = (): never => { throw new Error(REAL_SOCKET_ERROR); };
@@ -489,6 +490,63 @@ async function main(): Promise<void> {
     ok("erpJobAgent.ts: find, stamp, numbers, company list, masters, master write, master id and the pin are each a held stretch", ["queue find", "queue stamp", "queue numbers", "queue company list", "queue masters", "queue master write", "queue master id", "queue pin"].every((l) => ja.includes(`"${l}"`)));
     ok("primaryRunner.ts: the readback runner's read is a held stretch", /withTallyHold\(k\.tallyUrl, "queue readback"/.test(src("services/primaryRunner.ts")));
     quiet();
+  }
+
+  // ═══ 7. THE SWITCH: PUSH_HOLD is off by default, and off is exactly the 1.5.33 behaviour ═══════════════
+  loud(); section("7. PUSH_HOLD: OFF BY DEFAULT; OFF IS THE OLD BEHAVIOUR, ON IS THE HOLD");
+  quiet();
+  {
+    loud();
+    ok("PUSH_HOLD is on only for the word on (any case, spaces ignored)", [undefined, "", "off", "0", "1", "true", "yes", "onn"].every((v) => !busy.pushHoldOn({ PUSH_HOLD: v })) && ["on", "ON", " On "].every((v) => busy.pushHoldOn({ PUSH_HOLD: v })));
+    ok("with no environment at all it is off", !busy.pushHoldOn({}));
+    quiet();
+    process.env.PUSH_HOLD = "off";
+    try {
+      // 7a: the lock primitives are inert
+      gate.resetGate();
+      const ev: string[] = [];
+      let sawHeld: boolean = true; let ctxInHold: unknown = "unset";
+      const A = gate.withTallyHold(URL_, "A", async () => { ev.push("A start"); sawHeld = busy.isPushHeld(); ctxInHold = busy.tallyCtx() ?? "none"; await delay(40); ev.push("A end"); });
+      const B = gate.withTallyHold(URL_, "B", async () => { ev.push("B start"); await delay(5); ev.push("B end"); });
+      await Promise.all([A, B]);
+      let bgCtx: unknown = "unset"; let bgCount = -1;
+      await busy.runAsBackground(async () => { bgCtx = busy.tallyCtx() ?? "none"; bgCount = busy.backgroundInFlight(); await delay(1); });
+      loud();
+      ok("off: two holds run at once (no queue, no hold taken), and nothing reads as held", ev.join(" | ") === "A start | B start | B end | A end" && (sawHeld as boolean) === false && ctxInHold === "none", ev.join(" | "));
+      ok("off: runAsBackground marks nothing and counts nothing on the wire", bgCtx === "none" && bgCount === 0, `${String(bgCtx)} ${bgCount}`);
+      quiet();
+
+      // the old gate: a nested call is refused by the old flag, and so is a merely concurrent one (the 1.5.33 behaviour, kept)
+      gate.resetGate();
+      let nested = ""; let conc = "";
+      try { await gate.withTally(URL_, "outer", async () => { await gate.withTally(URL_, "inner", async () => 1); }); } catch (e) { nested = (e as Error).message; }
+      const first = gate.withTally(URL_, "first", async () => { await delay(40); });
+      await delay(10);
+      const second = gate.withTally(URL_, "second", async () => 2).catch((e) => { conc = (e as Error).message; });
+      await Promise.all([first, second]);
+      loud();
+      ok("off: withTally is the old gate: nesting is refused by name", /withTally\("inner"\) was called inside withTally\("outer"\)/.test(nested), nested);
+      ok("off: and, as on 1.5.33, a merely concurrent caller is refused too (the process-wide flag)", /withTally\("second"\) was called inside withTally\("first"\)/.test(conc), conc);
+      quiet();
+
+      // a real safePush: same requests in the same order, a background read is NOT held back, nothing reads as held
+      fresh();
+      const polls: Promise<unknown>[] = []; const errs: string[] = []; let everHeld = false;
+      const pushP = safe.safePush(URL_, COMPANY, payload("OFF1"));
+      const sampler = (async () => { for (let i = 0; i < 40; i++) { if (busy.isPushHeld()) everHeld = true; await delay(15); } })();
+      for (const at of [15, 60, 110, 160, 230, 320, 420, 520]) polls.push((async () => { await delay(at); try { await bgCounter(); } catch (e) { errs.push((e as Error).message); } })());
+      const res = await pushP;
+      await Promise.all([...polls, sampler]);
+      const sp = pushSpan()!;
+      const bgs = hits.filter((h) => h.kind === "bg");
+      loud();
+      ok("off: the push lands and reads back clean, with the same three requests in the same order", res.ok && res.stage === "done" && hits.filter((h) => h.kind === "push").map((h) => h.id).join() === "MkBills,IMPORT,MkVerify", `${res.stage} ${hits.map((h) => h.id).join()}`);
+      ok("off: a background read issued during the push is not held back (some start before the push ends), none fail, nothing is ever held", errs.length === 0 && bgs.length === 8 && bgs.some((h) => h.s < sp.e) && !everHeld, `errs=${errs.length} bgs=${bgs.length} everHeld=${everHeld}`);
+      ok("off: nothing is left held or counted on the wire afterwards", !busy.isPushHeld() && busy.backgroundInFlight() === 0);
+      quiet();
+    } finally {
+      process.env.PUSH_HOLD = "on";
+    }
   }
 
   tallyMock.uninstallMock();

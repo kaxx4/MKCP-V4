@@ -18,7 +18,7 @@
  *     health probe actually succeeds — never on a timer, never optimistically.
  */
 import { tallyPost, HEALTH_XML } from "../tally.js";
-import { isTallyBusy, tallyCtx, runInHold, runInGate, acquirePushHold, runNeutral, releasePushHold, backgroundInFlight, backgroundStartCount } from "./tallyBusy.js";
+import { isTallyBusy, pushHoldOn, tallyCtx, runInHold, runInGate, acquirePushHold, runNeutral, releasePushHold, backgroundInFlight, backgroundStartCount } from "./tallyBusy.js";
 import { primaryModeOn, PinRefused } from "./primaryMode.js";
 
 export type GateState = "closed" | "open" | "probing";
@@ -103,6 +103,7 @@ export async function probe(tallyUrl: string, timeoutMs = 10_000): Promise<boole
  * same push runs at once, with the same failure counting, instead of queueing behind itself.
  */
 export async function withTally<T>(tallyUrl: string, label: string, fn: () => Promise<T>): Promise<T> {
+  if (!pushHoldOn()) return withTallyLegacy(tallyUrl, label, fn);
   const ctx = tallyCtx();
   /* NESTING THIS DEADLOCKS, so say so instead of hanging.
      Calls are serialised through `chain`: the outer call holds it until `fn` resolves, so a `withTally` INSIDE `fn` queues behind a link that
@@ -152,6 +153,59 @@ export async function withTally<T>(tallyUrl: string, label: string, fn: () => Pr
 }
 
 /**
+ * `withTally` exactly as it ran on 1.5.33, used while PUSH_HOLD is off (the default): the process-wide `inside` flag for nesting, and a failure is
+ * "busy" whenever the busy flag is up. Kept as a copy so the switch off really is the old behaviour.
+ */
+let inside: string | null = null;
+
+async function withTallyLegacy<T>(tallyUrl: string, label: string, fn: () => Promise<T>): Promise<T> {
+  if (state === "open") {
+    await maybeRecover(tallyUrl);
+    if (state === "open") {
+      throw new TallyUnavailableError(lastFailure?.reason ?? "a previous request failed");
+    }
+  }
+  /* Nesting deadlocks, so say so instead of hanging (see the note on `withTally`). */
+  if (inside) {
+    throw new Error(
+      `withTally("${label}") was called inside withTally("${inside}"). ` +
+      `Nesting deadlocks — the inner call queues behind the outer, which cannot finish. ` +
+      `safePush and pushBankPlan already go through the gate; call them directly.`,
+    );
+  }
+  const run = chain.then(async () => {
+    // Re-check inside the queue: the request ahead of us may have broken it.
+    if (state === "open") throw new TallyUnavailableError(lastFailure?.reason ?? "a previous request failed");
+    inside = label;
+    try {
+      const out = await fn();
+      consecutiveFailures = 0;
+      return out;
+    } catch (e) {
+      /* D-M.256 item 4: a company-pin refusal means NOTHING was sent. It is no evidence about the port and never counts towards the breaker. */
+      if (e instanceof PinRefused) throw e;
+      // TALLY-6: a failure while a pull is running is "busy", not breaker evidence.
+      // D-M.256 item 5: in the primary mode a pull can never overlap a write (tallyLane.ts), so a failure is real evidence and is never excused as "busy".
+      if (isTallyBusy() && !primaryModeOn() && !(e instanceof TallyUnavailableError)) {
+        throw e instanceof TallyBusyError ? e : new TallyBusyError((e as Error).message);
+      }
+      consecutiveFailures++;
+      lastFailure = { at: Date.now(), reason: (e as Error).message };
+      if (consecutiveFailures >= BREAK_AFTER) {
+        state = "open";
+        console.error(`[tallyGate] circuit OPEN after ${consecutiveFailures} failures — refusing further writes until a probe succeeds. Last: ${label}: ${(e as Error).message}`);
+      }
+      throw e;
+    } finally {
+      inside = null;
+      if (SETTLE_MS > 0) await new Promise(r => setTimeout(r, SETTLE_MS));
+    }
+  });
+  chain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/**
  * Hold Tally for a WHOLE stretch of work: a push with its masters read, its import, its read-back and any number list (dummy run, 1-Dec-2026:
  * background reads went out between the push's own requests). Queues on the same chain as `withTally`, so it waits its turn behind other work
  * and everything else waits behind it. It then waits for the background requests already on the wire to finish (tallyBusy.ts), and while it
@@ -159,6 +213,8 @@ export async function withTally<T>(tallyUrl: string, label: string, fn: () => Pr
  * (a renumbered retry, a bank plan's pushes), it simply runs `fn`: the gate is already held.
  */
 export async function withTallyHold<T>(tallyUrl: string, label: string, fn: () => Promise<T>): Promise<T> {
+  /* PUSH_HOLD is off (the default): no hold, no queueing beyond what each `withTally` step already does, exactly as 1.5.33. */
+  if (!pushHoldOn()) return fn();
   const ctx = tallyCtx();
   if (ctx?.hold) return fn();
   if (ctx?.gate) {

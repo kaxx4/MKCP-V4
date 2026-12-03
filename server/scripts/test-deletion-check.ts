@@ -591,11 +591,13 @@ async function main(): Promise<void> {
   {
     // P2.1 push hold: the checker's run is background work (it waits while a push holds Tally), and the real wiring asks the push flag too
     let bg: boolean | null = null; let heldCtx: boolean | null = null;
+    const holdWas = process.env.PUSH_HOLD; process.env.PUSH_HOLD = "on";   // the background mark exists only while PUSH_HOLD is on (it is off by default)
     const bgc = new dc.DeletionChecker({
       run: async () => { const c = busy.tallyCtx(); bg = !!c?.background; heldCtx = !!c?.hold; return { state: "ok", reason: null, listed: 0, mirrored: 0, missing: 0, lines: [], removed: [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0 } as any; },
       busy: () => false, now: () => new Date(), setTimer: () => 0, clearTimer: () => {}, log: () => {},
     }, OPTS);
     bgc.start(); bgc.request("scan"); await flush(); bgc.stop();
+    if (holdWas === undefined) delete process.env.PUSH_HOLD; else process.env.PUSH_HOLD = holdWas;
     const idx = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
     loud();
     ok("the deletion check runs as background work, never inside a push's hold", bg === true && heldCtx === false, `bg=${bg} hold=${heldCtx}`);

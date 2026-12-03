@@ -18,6 +18,7 @@ import { createServer, type Server } from "node:http";
 import { withTally, withTallyHold, gateState, resetGate, TallyUnavailableError, TallyBusyError } from "../src/services/tallyGate.js";
 import { beginTallyWork, endTallyWork, runAsBackground, gateBackgroundRequest } from "../src/services/tallyBusy.js";
 
+process.env.PUSH_HOLD = "on";   // these cases are about the hold, which is off unless PUSH_HOLD=on
 const PORT = 19_123;
 const URL = `http://127.0.0.1:${PORT}`;
 

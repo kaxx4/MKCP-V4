@@ -35,9 +35,18 @@ export function isTallyBusy(): boolean { return active > 0; }
 // mirror loop, the pull-sync routes (nightly, scheduled, price and GST, a person's Sync now), the status check, the push-to-mirror rescan.
 // The mark travels with the work (AsyncLocalStorage), so every `tallyPost` under it is held back without any change at the call sites.
 //
+// SWITCH: PUSH_HOLD=on turns all of this on. Default OFF: with the switch off (unset, empty, off or anything but "on") `withTallyHold` just runs its
+// function, `runAsBackground` and `gateBackgroundRequest` pass straight through, `isPushHeld()` is false, and `withTally` is the exact code that
+// ran on 1.5.33 (tallyGate.ts `withTallyLegacy`). Read at each call, so a test can flip it; the agent reads it from its environment at start.
+//
 // This file holds only the state. The lock is the gate's own chain: the hold occupies it, so every `withTally` caller queues behind a push
 // exactly as before. There is no second lock.
 import { AsyncLocalStorage } from "node:async_hooks";
+
+/** PUSH_HOLD=on turns the push hold on. Anything else (unset, empty, off) leaves the push path exactly as it was on 1.5.33. */
+export function pushHoldOn(env: Record<string, string | undefined> = process.env): boolean {
+  return (env.PUSH_HOLD ?? "").trim().toLowerCase() === "on";
+}
 
 /* The context of one async flow. `hold` and `gate` carry a token that goes dead when the stretch or the step ends, so work that was started
    inside one and outlives it (a setTimeout, an unawaited promise: P2.7's push-to-mirror write is one) does not keep a pass it no longer has. */
@@ -90,10 +99,10 @@ export function runInGate<T>(label: string, fn: () => T): { out: T; done: () => 
 }
 
 /** Run `fn` with NO ambient context at all: not background, not held, not a gate step. For shared work started on behalf of whoever asks first (the gate's recovery probe), which must not take on the starter's context. */
-export function runNeutral<T>(fn: () => T): T { return als.exit(fn); }
+export function runNeutral<T>(fn: () => T): T { return pushHoldOn() ? als.exit(fn) : fn(); }
 
 /** True while a push stretch holds Tally. A background reader that would rather skip a round than wait asks this. */
-export function isPushHeld(): boolean { return holds > 0; }
+export function isPushHeld(): boolean { return pushHoldOn() && holds > 0; }
 /** What holds Tally now (for a log line), or null. */
 export function pushHeldLabel(): string | null { return holds > 0 ? heldLabel : null; }
 /** How many background requests are on the wire right now (for the tests and the status). */
@@ -103,6 +112,7 @@ export function backgroundStartCount(): number { return bgStarted; }
 
 /** Mark `fn` and everything it awaits as background work: each Tally request waits while a push is held. A push stretch started inside keeps its own pass. */
 export function runAsBackground<T>(fn: () => T): T {
+  if (!pushHoldOn()) return fn();
   const c = tallyCtx();
   if (c?.hold) return fn();
   const prev = als.getStore() ?? {};
@@ -111,6 +121,7 @@ export function runAsBackground<T>(fn: () => T): T {
 
 /** Used by `tallyPost`: a background request waits for a held push to finish, and counts as on the wire until it settles. Anything else passes straight through. `label` is the request's id, for the log. */
 export function gateBackgroundRequest<T>(fn: () => Promise<T>, label = "request"): Promise<T> {
+  if (!pushHoldOn()) return fn();
   const c = tallyCtx();
   if (!c?.background || c.hold) return fn();
   const start = (): Promise<T> => {
