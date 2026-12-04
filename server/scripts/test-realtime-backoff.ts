@@ -2,7 +2,7 @@
  * Polling less, smartly (owner, 20-Nov-2026): the voucher check backs off while nothing changes and snaps back when something does.
  * Offline: no Tally, no database. Asserts the schedule (`nextVoucherStep`) and that `nudge()` brings the next check forward.
  */
-import { RealtimeSync, nextVoucherStep } from "../src/services/realtimeSync.js";
+import { RealtimeSync, nextVoucherStep, failedScanRetryMs, beginRetryMs } from "../src/services/realtimeSync.js";
 
 let failed = 0;
 const eq = (label: string, got: unknown, want: unknown) => {
@@ -23,6 +23,13 @@ const rt = new RealtimeSync("http://tally.invalid:9000", {} as never, null, { ti
 eq("a fresh poller reports no voucher checks", rt.getStatus().voucherChecks, 0);
 rt.nudge();
 eq("nudge does not throw and leaves the poller stopped", rt.getStatus().running, false);
+
+// 4-Dec-2026: a failed watched scan retries after 5 s doubling to 30 s; a start with no company retries after 15 s doubling to 5 minutes.
+eq("first failed scan retries in 5 s", failedScanRetryMs(1), 5_000);
+eq("second in 10 s", failedScanRetryMs(2), 10_000);
+eq("capped at 30 s", failedScanRetryMs(9), 30_000);
+eq("first start retry in 15 s", beginRetryMs(1), 15_000);
+eq("start retry capped at 5 minutes", beginRetryMs(20), 300_000);
 
 if (failed) { console.error(`${failed} check(s) failed`); process.exit(1); }
 console.log("realtime backoff: all checks passed");

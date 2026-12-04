@@ -143,6 +143,10 @@ interface Pending { vouchers: boolean; masters?: boolean }
 type TickSource = "timer" | "nudge" | "kick";
 /** How soon a nudged scan that could not start (Tally busy, a scan in flight) is tried again. */
 const KICK_RETRY_MS = 1_500;
+/** A watched scan that failed is tried again after 5 s, doubling to 30 s while it keeps failing (owner, 4-Dec-2026: a failure used to wait for the 30 s tick every time). */
+export function failedScanRetryMs(failures: number): number { return Math.min(30_000, 5_000 * 2 ** Math.max(0, failures - 1)); }
+/** Starting the watch when Tally had no company open, or the first read failed: try again after 15 s, doubling to 5 minutes (it used to give up for good). */
+export function beginRetryMs(attempts: number): number { return Math.min(300_000, 15_000 * 2 ** Math.max(0, attempts - 1)); }
 
 export class RealtimeSync {
   private timer: NodeJS.Timeout | null = null;
@@ -168,6 +172,11 @@ export class RealtimeSync {
   private retryNext: Pending = { vouchers: false };
   private lastVoucherScanAt = 0;
   private kickTimer: NodeJS.Timeout | null = null;
+  /** Watched scans failed in a row (reset by one that lands): sets the retry delay. */
+  private failedScans = 0;
+  /** Failed starts in a row, and the timer of the next try; cleared by stop(). */
+  private beginAttempts = 0;
+  private beginTimer: NodeJS.Timeout | null = null;
   /** P2.2: told after a voucher scan that a counter move or a nudge asked for has finished without error (watched mode only), so the deletion check can follow it. */
   private onTriggeredScan: (() => void) | null = null;
   /** The tick on which the next voucher check is due, and how many checks in a row found nothing. */
@@ -225,7 +234,7 @@ export class RealtimeSync {
   private async begin(): Promise<void> {
     try {
       this.company = convertCompanies(await tallyPost(this.tallyUrl, HEALTH_XML, 10_000))[0]?.name ?? null;
-      if (!this.company) { console.warn("[realtime] no company loaded — not starting"); return; }
+      if (!this.company) { console.warn("[realtime] no company loaded — not starting yet"); this.retryBegin(); return; }
 
       const tallyNow = await this.detector.fetchCurrentAlterIds(this.tallyUrl, this.company);
 
@@ -257,8 +266,10 @@ export class RealtimeSync {
       }
     } catch (e) {
       console.warn(`[realtime] could not establish a baseline: ${(e as Error).message}`);
+      this.retryBegin();
       return;
     }
+    this.beginAttempts = 0;
     this.timer = setInterval(() => void this.tick(), this.opts.tickMs);
     this.status.running = true;
   }
@@ -280,7 +291,19 @@ export class RealtimeSync {
     this.nextVoucherTick = this.ticks + 1;
   }
 
+  /** Start again later, by itself: nothing else would ever call start() after a boot with Tally closed (audit, 4-Dec-2026). */
+  private retryBegin(): void {
+    if (this.beginTimer) return;
+    const ms = beginRetryMs(++this.beginAttempts);
+    console.warn(`[realtime] will try to start the watch again in ${Math.round(ms / 1000)} s`);
+    this.beginTimer = setTimeout(() => { this.beginTimer = null; void this.start(); }, ms);
+    this.beginTimer.unref?.();
+  }
+
   stop(): void {
+    if (this.beginTimer) clearTimeout(this.beginTimer);
+    this.beginTimer = null;
+    this.beginAttempts = 0;
     this.clearKick();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
@@ -372,26 +395,34 @@ export class RealtimeSync {
             console.log(`[realtime] ${n} voucher(s) changed: ${changed.vouchers.voucherNumbers.slice(0, 6).join(", ")}${n > 6 ? ` +${n - 6}` : ""}`);
             const converted = await this.orchestrator.syncChangedVouchers(this.company, this.cursor.transactionId);
             const applied = converted.tallymessage.length;
+            let writeErrors: string[] = [];
             if (applied && this.supabase) {
               // No prune range: these are individual edits scattered across the
               // year, not a window being rebuilt. Pruning by date here would
               // delete vouchers that simply did not change.
-              await this.supabase.syncVouchers(converted.tallymessage, this.company);
+              writeErrors = (await this.supabase.syncVouchers(converted.tallymessage, this.company))?.errors ?? [];
             }
             this.status.vouchersApplied += applied;
             this.status.lastChangeAt = new Date().toISOString();
+            /* A voucher whose lines did not land was un-stamped by syncVouchers. Moving the cursor past it would leave it to the 15-minute sync, so the
+               cursor stays and the scan is tried again soon (audit, 4-Dec-2026). Re-reading the same vouchers is safe: the write is an upsert. */
+            if (writeErrors.length > 0) throw new Error(`voucher write incomplete: ${writeErrors.join("; ").slice(0, 200)}`);
             this.cursor = { ...this.cursor, transactionId: changed.vouchers.maxAlterId };
           }
           this.detector.updateSnapshot(this.cursor);
         }
       }
       this.status.lastError = null;
+      this.failedScans = 0;
       triggeredScanDone = asked.vouchers;
     } catch (e) {
       this.status.lastError = (e as Error).message;
       console.warn(`[realtime] tick failed: ${this.status.lastError}`);
-      // Watched mode: what was asked for and did not finish is wanted again, at the next tick (never in a tight loop).
-      if (this.watched) this.retryNext.vouchers ||= asked.vouchers;
+      // Watched mode: what was asked for and did not finish is wanted again: after 5 s, doubling to 30 s while it keeps failing (never a tight loop).
+      if (this.watched) {
+        this.retryNext.vouchers ||= asked.vouchers;
+        if (asked.vouchers) this.scheduleKick(failedScanRetryMs(++this.failedScans));
+      }
     } finally {
       this.inFlight = false;
       // A nudge that arrived while this scan ran is waiting: run it soon, not at the next 30 s tick.
