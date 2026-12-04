@@ -42,9 +42,9 @@
  * nothing else has run it; and after the nightly full sync. Never while a push, a person's sync, a mirror run or a scan holds Tally (the same
  * busy flags as the watcher); one at a time.
  *
- * ── OFF by default ────────────────────────────────────────────────────────
- * Only `DELETION_CHECK=on` starts it (`deletionCheckOn`), like the change watcher it builds on. Off, deletions wait for the nightly sync's own
- * per-day prune, as today.
+ * ── ON by default since 1.5.35 (owner, 4-Dec-2026) ────────────────────────
+ * It runs unless `DELETION_CHECK=off` (`deletionCheckMode`), like the change watcher it builds on; `DELETION_CHECK=dryrun` never prunes. Off,
+ * deletions wait for the nightly sync's own per-day prune, as before.
  */
 import { sameCompany, type TallyCounters } from "./tallyCounters.js";
 import { indiaMinuteOfDay } from "./nightWindow.js";
@@ -54,8 +54,8 @@ import { readVoucherList } from "./tally/mirrorListRead.js";
 import { isRealGuidShape, type SupabaseSync } from "./supabaseSync.js";
 
 /**
- * DELETION_CHECK: `on` runs it and prunes; `dryrun` runs everything except the prune and logs exactly which mirror rows it WOULD remove, by voucher
- * type (the first run on the real books must be a dry run); anything else, or nothing, is off. Read when the agent starts, never at import.
+ * DELETION_CHECK: `off` is off; `dryrun` runs everything except the prune and logs exactly which mirror rows it WOULD remove, by voucher type;
+ * anything else, or nothing, runs it and prunes (on by default since 1.5.35, owner, 4-Dec-2026). Read when the agent starts, never at import.
  */
 export type DeletionMode = "off" | "on" | "dryrun";
 export function deletionCheckMode(env: Record<string, string | undefined> = process.env): DeletionMode {
@@ -63,7 +63,7 @@ export function deletionCheckMode(env: Record<string, string | undefined> = proc
   const v = (env.DELETION_CHECK ?? "").trim().toLowerCase();
   return v === "off" ? "off" : v === "dryrun" ? "dryrun" : "on";
 }
-/** True only when DELETION_CHECK=on (a real prune). `dryrun` is not "on": it never prunes. */
+/** True when the check prunes for real (the default; not off, not dryrun). `dryrun` is not "on": it never prunes. */
 export function deletionCheckOn(env: Record<string, string | undefined> = process.env): boolean {
   return deletionCheckMode(env) === "on";
 }

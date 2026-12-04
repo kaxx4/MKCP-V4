@@ -35,7 +35,7 @@ export function isTallyBusy(): boolean { return active > 0; }
 // mirror loop, the pull-sync routes (nightly, scheduled, price and GST, a person's Sync now), the status check, the push-to-mirror rescan.
 // The mark travels with the work (AsyncLocalStorage), so every `tallyPost` under it is held back without any change at the call sites.
 //
-// SWITCH: PUSH_HOLD=on turns all of this on. Default OFF: with the switch off (unset, empty, off or anything but "on") `withTallyHold` just runs its
+// SWITCH: PUSH_HOLD. ON by default since 1.5.35 (owner, 4-Dec-2026); only PUSH_HOLD=off turns it off. With the switch off `withTallyHold` just runs its
 // function, `runAsBackground` and `gateBackgroundRequest` pass straight through, `isPushHeld()` is false, and `withTally` is the exact code that
 // ran on 1.5.33 (tallyGate.ts `withTallyLegacy`). Read at each call, so a test can flip it; the agent reads it from its environment at start.
 //
@@ -43,7 +43,7 @@ export function isTallyBusy(): boolean { return active > 0; }
 // exactly as before. There is no second lock.
 import { AsyncLocalStorage } from "node:async_hooks";
 
-/** PUSH_HOLD=on turns the push hold on. Anything else (unset, empty, off) leaves the push path exactly as it was on 1.5.33. */
+/** The push hold is on unless PUSH_HOLD=off (default on since 1.5.35). PUSH_HOLD=off leaves the push path exactly as it was on 1.5.33. */
 export function pushHoldOn(env: Record<string, string | undefined> = process.env): boolean {
   /* Owner, 4-Dec-2026 (1.5.35): on by default, so the office PC needs no settings edit; only an explicit `off` turns it off. */
   return (env.PUSH_HOLD ?? "").trim().toLowerCase() !== "off";

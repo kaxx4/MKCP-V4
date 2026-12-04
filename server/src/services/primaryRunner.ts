@@ -13,9 +13,10 @@ import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ErpJobAgent, Journal, type JournalEntry, supabaseErpQueue, tallySeams, tallyPinSeam, type RunReport } from "./erpJobAgent.js";
 import {
-  planMirrorWork, runMirrorSync, runDayCheck, runRepull, applyAcceptedDrops, supabaseMirrorStore, tallyMirrorReads,
-  type MirrorStore, type MirrorTally, type MirrorWork,
+  planMirrorWork, runMirrorSync, runDayCheck, runRepull, applyAcceptedDrops, runHeal, supabaseMirrorStore, tallyMirrorReads, HEAL_RETRY_MS,
+  type MirrorStore, type MirrorTally, type MirrorWork, type HealReport,
 } from "./erpMirrorSync.js";
+import { inFullRunWindow } from "./nightWindow.js";
 import { pendingVanishAcks, normType, type MirrorAlarm } from "./mirrorGuards.js";
 import { firePreflightNudge } from "./preflightNudge.js";
 import { runMasters, supabaseMastersStore, fetchGstWithinLimit, type MastersStore } from "./erpMasters.js";
@@ -230,7 +231,10 @@ export function guardedMirrorTally(tally: MirrorTally, pin: () => Promise<string
  * is refused, runMirrorSync marks the run failed (the mark stays, the staged rows are kept), and nothing from that read reaches the mirror.
  */
 export function guardedMirrorStore(store: MirrorStore, pinNow: () => Promise<string | null>): MirrorStore {
-  return guardStoreCalls(store, pinNow, { swap: "the swap", swapAccepted: "an accepted swap", checkDays: "the day check is stored" });
+  /* The heal by day (owner, 4-Dec-2026) queues re-pulls and lowers the mark from what Tally said, so it is pinned like the day check. Only wrapped
+     when the store has it: a wrapper on a missing method would make a store look as if it could heal. */
+  return guardStoreCalls(store, pinNow, { swap: "the swap", swapAccepted: "an accepted swap", checkDays: "the day check is stored",
+    ...(store.healBelowMark ? { healBelowMark: "the heal by day is stored" } : {}) });
 }
 
 /**
@@ -308,6 +312,8 @@ export type RunnerResult = {
   alarms?: MirrorAlarm[];
   /** D-M.281: voucher types an Owner's acknowledgement let this run prune (the acknowledgement is used up once the run swapped) */
   released?: string[];
+  /** An incremental refused because Tally's highest AlterID is below the mark (owner, 4-Dec-2026: the heal by day follows outside the night slot) */
+  needsFullRun?: boolean;
 };
 export interface MirrorRunners {
   /** `released`: the voucher types an Owner has acknowledged as vanished (D-M.281); a run may prune them. */
@@ -315,12 +321,15 @@ export interface MirrorRunners {
   check(store: MirrorStore, tally: MirrorTally, log: (l: string) => void, released?: string[]): Promise<RunnerResult>;
   repull(store: MirrorStore, tally: MirrorTally, log: (l: string) => void, released?: string[]): Promise<RunnerResult | null>;
   accepted(store: MirrorStore, log: (l: string) => void): Promise<{ state: string }[]>;
+  /** The heal by day (owner, 4-Dec-2026). Optional so a test's own runners need not have it; absent, a due full run waits for the slot as before. */
+  heal?(store: MirrorStore, tally: MirrorTally, log: (l: string) => void): Promise<HealReport>;
 }
 export const REAL_MIRROR_RUNNERS: MirrorRunners = {
   mirror: (store, tally, kind, log, released) => runMirrorSync({ store, tally, kind, log, released }),
   check: (store, tally, log, released) => runDayCheck({ store, tally, log, released }),
   repull: (store, tally, log, released) => runRepull({ store, tally, log, released }),
   accepted: (store, log) => applyAcceptedDrops({ store, log }),
+  heal: (store, tally, log) => runHeal({ store, tally, log }),
 };
 
 export interface MirrorTickReport { skipped: string | null; planned: MirrorWork[]; did: { work: string; state: string; note?: string }[] }
@@ -339,7 +348,9 @@ export interface MirrorHold {
   /** When the alarm last reached the ERP's sync-health row (tally_sync_history), if it has. */
   healthAt?: string;
 }
-export interface MirrorLoopStatus extends LoopStatus { alarms: MirrorAlarmNote[]; holds: MirrorHold[] }
+export interface MirrorLoopStatus extends LoopStatus { alarms: MirrorAlarmNote[]; holds: MirrorHold[];
+  /** The last heal by day (owner, 4-Dec-2026): when, what the database said, and the earliest the next may be asked. */
+  lastHeal?: { at: string; state: HealReport["state"]; note: string | null; notBefore: string | null } }
 
 /** D-M.281: a hold that lasts this many runs in a row also reaches the ERP's sync-health signal (the web's sync log), so it is never silent. */
 export const MIRROR_HOLD_HEALTH_AFTER = 2;
@@ -401,6 +412,8 @@ export class PrimaryMirrorLoop {
   private nudgeSeq = 0;
   private servedSeq = 0;
   private lastIncrementalOkAt = 0;
+  /** The heal by day is not asked again before this (a refused, failed or unavailable heal waits HEAL_RETRY_MS). */
+  private healNotBefore = 0;
 
   /** The change watcher is (true) or is no longer (false) healthy. Unwatched, the loop is exactly what it was. */
   setWatched(on: boolean): void { this.watched = on; }
@@ -469,7 +482,9 @@ export class PrimaryMirrorLoop {
         this.o.plan.hasMark(), this.o.plan.fullDue(), this.o.plan.lastCheckAt(), this.o.plan.queuedRepulls(),
         this.o.store.acceptedRuns(), this.o.store.lastFullRun(),
       ]);
-      rep.planned = planMirrorWork({ now, hasMark, fullDue, lastFullAt: last ? new Date(last.finished_at) : null, lastCheckAt, queuedRepulls, acceptedDrops: accepted.length });
+      rep.planned = planMirrorWork({ now, hasMark, fullDue, lastFullAt: last ? new Date(last.finished_at) : null, lastCheckAt, queuedRepulls, acceptedDrops: accepted.length,
+        /* no heal runner (a test's own runners): never planned, so the pass is what it was */
+        healNotBefore: !run.heal ? new Date(8.64e15) : this.healNotBefore > 0 ? new Date(this.healNotBefore) : null });
       for (const w of rep.planned) {
         if (w === "incremental" && this.watched && this.nudgeSeq <= this.servedSeq && now.getTime() - this.lastIncrementalOkAt < MIRROR_SAFETY_MS) continue;   // P2.1: the watcher saw nothing move
         if (this.o.queueBusy?.()) { rep.skipped = "the queue became busy; the rest waits for the next pass"; break; }
@@ -502,7 +517,14 @@ export class PrimaryMirrorLoop {
               break;
             }
           }
+          /* Owner, 4-Dec-2026: an incremental refused because Tally is below the mark (the newest voucher was deleted) asks the database to heal by
+             day at once, outside the night slot, instead of leaving the mirror still until 00:30. */
+          if (w === "incremental" && r.state === "refused" && r.needsFullRun && !inFullRunWindow(now) && now.getTime() >= this.healNotBefore) {
+            await this.healNow(run, tally, log, rep, now, seq0);
+          }
           if (r.state !== "swapped") break;     // a refused or failed run stops the pass; the next pass plans again
+        } else if (w === "heal") {
+          await this.healNow(run, tally, log, rep, now, seq0);
         } else if (w === "check") {
           const r = await run.check(this.o.store, tally, log, this.releasedNow(now.getTime()));
           await this.settleRun("day_check", r, now.toISOString());
@@ -530,6 +552,33 @@ export class PrimaryMirrorLoop {
       rep.skipped = this.status.lastNote;
     } finally { this.status.busy = false; }
     return rep;
+  }
+
+  /**
+   * The heal by day (owner, 4-Dec-2026; erpMirrorSync.runHeal, web migration 0399). The database decides; when it healed, the one-day re-pulls it
+   * queued run now (each judged by the swap's per-day floor), then one incremental from the lowered mark, so the mirror is current again within the
+   * pass. A refused, failed or unavailable heal is not asked again for HEAL_RETRY_MS, and the full run stays due for the night slot. Never throws.
+   */
+  private async healNow(run: MirrorRunners, tally: MirrorTally, log: (l: string) => void, rep: MirrorTickReport, now: Date, seq0: number): Promise<void> {
+    if (!run.heal) return;
+    const h = await run.heal(this.o.store, tally, log);
+    rep.did.push({ work: "heal", state: h.state, note: h.error ?? undefined });
+    this.healNotBefore = h.state === "healed" ? 0 : now.getTime() + HEAL_RETRY_MS;
+    this.status.lastHeal = { at: now.toISOString(), state: h.state, note: h.error, notBefore: this.healNotBefore ? new Date(this.healNotBefore).toISOString() : null };
+    if (h.state !== "healed") return;
+    for (let i = 0; i < 7; i++) {
+      if (this.o.queueBusy?.()) return;
+      const r = await run.repull(this.o.store, tally, log, this.releasedNow(now.getTime()));
+      if (!r) break;
+      await this.settleRun("repull", r, now.toISOString());
+      rep.did.push({ work: "repull", state: r.state, note: r.error ?? undefined });
+      if (r.state !== "swapped") break;
+    }
+    if (this.o.queueBusy?.()) return;
+    const r = await run.mirror(this.o.store, tally, "incremental", log, []);
+    await this.settleRun("full", r, now.toISOString());
+    rep.did.push({ work: "incremental", state: r.state, note: r.error ?? undefined });
+    if (/^(swapped|ok|gaps)$/.test(r.state)) { this.lastIncrementalOkAt = now.getTime(); this.servedSeq = Math.max(this.servedSeq, seq0); }
   }
 
   private runLoop: (() => Promise<void>) | null = null;

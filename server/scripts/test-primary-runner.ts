@@ -149,6 +149,60 @@ const noop = () => {};
     ok("an Owner-accepted drop is applied first, before any run that swaps", t.planned[0] === "apply_accepted" && calls[0] === "accepted" && calls[1] === "full");
   }
   {
+    /* Owner, 4-Dec-2026: the heal by day. Live 4-Dec-2026 the newest voucher (a Payment) was deleted at 15:46, Tally fell below the mark, and the
+       mirror refused every incremental for 6 hours and more because a full run only starts from 00:30 to 05:00. These run on a DAY clock. */
+    const DAY = Date.parse("2026-11-06T10:00:00Z");   // 15:30 India time
+    const healRunner = (state: "healed" | "refused" | "unavailable" | "failed") => async () => { calls.push(`heal:${state}`); return { state, result: null, error: state === "healed" ? null : `x ${state}`, repullsQueued: 1, tallyHighest: 130 }; };
+    calls.length = 0;
+    let l = mk(plan({ fullDue: true }), runners({ heal: healRunner("healed") }), { now: () => DAY });
+    let t = await l.tick();
+    ok("in the day with a full run due: the heal is asked, then the re-pulls it queued, then one incremental from the lowered mark",
+      t.planned.join() === "heal" && calls.join() === "heal:healed,repull,repull,incremental", `${t.planned.join()} / ${calls.join()}`);
+    ok("the status shows the last heal", l.status.lastHeal?.state === "healed" && l.status.lastHeal?.notBefore === null);
+    calls.length = 0;
+    l = mk(plan({ fullDue: true }), runners({ heal: healRunner("refused") }), { now: () => DAY });
+    t = await l.tick();
+    ok("a refused heal runs nothing else: no re-pull, no incremental, never a full run in the day", calls.join() === "heal:refused", calls.join());
+    calls.length = 0;
+    t = await l.tick();
+    ok("...and the next pass does not ask again for 30 minutes (the full run stays due for the night)", calls.join() === "" && t.planned.join() === "" && !!l.status.lastHeal?.notBefore, `${calls.join()} / ${t.planned.join()}`);
+    calls.length = 0;
+    let clock = DAY;
+    l = mk(plan({ fullDue: true }), runners({ heal: healRunner("unavailable") }), { now: () => clock });
+    await l.tick(); clock += 31 * 60_000; await l.tick();
+    ok("0399 not applied (unavailable): asked once, then again only after 30 minutes", calls.join() === "heal:unavailable,heal:unavailable", calls.join());
+    /* The incremental refused in the same pass (the deletion just happened): the heal follows at once, not at the next pass. */
+    calls.length = 0;
+    let first = true;
+    l = mk(plan(), runners({
+      heal: healRunner("healed"),
+      mirror: async (_s, _t, kind) => { calls.push(kind); if (first) { first = false; return { state: "refused", error: null, needsFullRun: true }; } return { state: "swapped", error: null }; },
+    }), { now: () => DAY });
+    t = await l.tick();
+    ok("an incremental refused because Tally is below the mark is followed in the same pass by the heal, its re-pulls and a fresh incremental",
+      calls.join() === "incremental,heal:healed,repull,repull,incremental", calls.join());
+    calls.length = 0; first = true;
+    l = mk(plan(), runners({ heal: healRunner("healed"), mirror: async (_s, _t, kind) => { calls.push(kind); if (first) { first = false; return { state: "refused", error: "a big drop" }; } return { state: "swapped", error: null }; } }), { now: () => DAY });
+    await l.tick();
+    ok("a refusal for any other reason (a big drop) does not ask the heal", calls.join() === "incremental", calls.join());
+    calls.length = 0; first = true;
+    l = mk(plan(), runners({ heal: healRunner("healed"), mirror: async (_s, _t, kind) => { calls.push(kind); if (first) { first = false; return { state: "refused", error: null, needsFullRun: true }; } return { state: "swapped", error: null }; } }), { now: () => NIGHT });
+    await l.tick();
+    ok("in the night slot the heal is not asked after a refused incremental (the next pass plans the full run)", calls.join() === "incremental", calls.join());
+    calls.length = 0;
+    await mk(plan({ fullDue: true }), runners(), { now: () => DAY }).tick();
+    ok("runners with no heal (as before 1.5.36): in the day a due full run waits and nothing runs", calls.join() === "", calls.join());
+    /* The pin: the heal stores what Tally said, so it is pinned like the day check. */
+    let pinned = 0;
+    const st = guardedMirrorStore(fakeStore({ healBelowMark: async () => ({ state: "healed" }) } as any), async () => { pinned++; return null; });
+    await st.healBelowMark!(1, []);
+    const refusedPin = guardedMirrorStore(fakeStore({ healBelowMark: async () => ({ state: "healed" }) } as any), async () => "another company is open");
+    let threw = "";
+    try { await refusedPin.healBelowMark!(1, []); } catch (e) { threw = (e as Error).message; }
+    ok("the heal's store call asks the pin fresh, and a wrong company refuses it before the database is called", pinned === 1 && /refused: the pinned company is not confirmed right before the heal by day is stored/.test(threw), threw);
+    ok("a store with no heal is not given one by the pin wrapper", guardedMirrorStore(fakeStore(), async () => null).healBelowMark === undefined);
+  }
+  {
     calls.length = 0;
     let masters = 0;
     await mk(plan({ hasMark: false }), runners(), { masters: async () => { masters++; return { ok: true, error: null }; } }).tick();

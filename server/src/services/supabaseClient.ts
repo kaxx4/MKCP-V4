@@ -111,6 +111,9 @@ export const ERP_TEST_RPCS: readonly string[] = [
   /* Task 1-5 (migration 0121): the list of Owner-accepted drops, read only. The
      swap itself is already on this list; the database checks the acceptance. */
   "erp_sync_accepted_runs",
+  /* The heal by day (owner, 4-Dec-2026; web migration 0399, proposed): the same machine and ZZTEST company-key checks (erp_sync_actor) apply in
+     the database, so the sandbox can prove it on the dummy against test rows only. */
+  "erp_sync_heal_below_mark",
   /* Task 1-6 (migration 0124): the latency rig. Emit and clean up ZZTEST signals (the database checks the
      sandbox key and the ZZTEST run name), and the read-only catch-up a screen calls. */
   "erp_signal_test_emit", "erp_signal_test_cleanup", "erp_signal_catch_up",

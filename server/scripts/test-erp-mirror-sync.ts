@@ -17,12 +17,13 @@
  *
  *   npx tsx scripts/test-erp-mirror-sync.ts
  */
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { createHash } from "node:crypto";
 import {
   mirrorRowFrom, scrubName, scrubSaltFrom, voucherProblem, isAccountingType, eachDay, runMirrorSync, assertParsedCollection, tallyMirrorReads,
-  parseBalance, ledgerProblem, ledgerRowFrom, ledgersFromParsed, runRepull, runDayCheck, planMirrorWork, applyAcceptedDrops, deriveStepState, swapMovedMirror, stageChunks, ERP_MIRROR_LEDGER_DEF, ERP_MIRROR_VOUCHERTYPE_DEF, ERP_MIRROR_UNIT_DEF, ERP_MIRROR_ITEM_DEF, voucherExtrasFromParsed, voucherExtraFields, ledgerContactFields, ERP_MIRROR_MARK_DEF,
+  parseBalance, ledgerProblem, ledgerRowFrom, ledgersFromParsed, runRepull, runDayCheck, runHeal, healMissing, HEAL_RETRY_MS, planMirrorWork, applyAcceptedDrops, deriveStepState, swapMovedMirror, stageChunks, ERP_MIRROR_LEDGER_DEF, ERP_MIRROR_VOUCHERTYPE_DEF, ERP_MIRROR_UNIT_DEF, ERP_MIRROR_ITEM_DEF, voucherExtrasFromParsed, voucherExtraFields, ledgerContactFields, ERP_MIRROR_MARK_DEF,
   indiaToday, ledgerPeriod, judgeLoadedPeriod, incrementalRanges, INCREMENTAL_CHUNK, ERP_MIRROR_VOUCHER_DEF, loadedPeriodFromParsed, tallyDateToIso, ERP_MIRROR_COMPANY_DEF,
   type MirrorStore, type MirrorTally, type MirrorRow, type SwapResult, type MirrorLedgerRow, type TallyLedger, type DayCheckVoucher, type AcceptedRun,
 } from "../src/services/erpMirrorSync.js";
@@ -293,6 +294,7 @@ function fakeTally(byDay: Record<string, any[]>, opts: { highest?: number; failO
   ok("no voucher is read: nothing can be above Tally's own highest", t.calls.join(",") === "highest", t.calls.join(","));
   ok("the refusal goes to the database with Tally's highest, so it records that a full run is due", s.swapArgs?.mark === 130 && s.staged.length === 0 && rep.state === "refused" && rep.swap?.reason === "needs_full_run");
   ok("the run's steps say why", s.steps.some((x) => /below the mark 150: needs a full run/.test(x.step)) && s.steps.some((x) => x.step === "refused: needs_full_run" && x.state === "failed"));
+  ok("the report says the refusal is needs_full_run, so the heal by day may follow (owner, 4-Dec-2026)", rep.needsFullRun === true);
   s = fakeStore({ mark: 150 }); t = fakeTally({}, { highest: 130 });
   rep = await runMirrorSync({ store: s.store, tally: t.tally, kind: "incremental" });
   ok("if the database swapped anyway, the agent fails the run", rep.state === "failed" && /did not refuse/.test(rep.error ?? ""), rep.error ?? "");
@@ -553,12 +555,71 @@ function fakeTally(byDay: Record<string, any[]>, opts: { highest?: number; failO
     const day = new Date("2026-11-06T05:00:00Z"); /* 10:30 India time, the working day */
     const dago = (h: number) => new Date(day.getTime() - h * 3_600_000);
     ok("in the day a weekly-due full waits; the small incremental runs instead", planMirrorWork({ now: day, hasMark: true, fullDue: false, lastFullAt: dago(8 * 24), lastCheckAt: dago(1), queuedRepulls: 0 }).join(",") === "incremental");
-    ok("in the day a full run flagged due waits; nothing reads the whole year", planMirrorWork({ now: day, hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0 }).join(",") === "");
+    /* Owner, 4-Dec-2026: in the day a due full run no longer just waits; the heal by day is asked (the database decides). Nothing reads the whole year. */
+    ok("in the day a full run flagged due does not run; the heal by day is asked instead (owner, 4-Dec-2026)", planMirrorWork({ now: day, hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0 }).join(",") === "heal");
+    ok("after a refused heal it waits: with healNotBefore ahead nothing runs, after it the heal is asked again",
+      planMirrorWork({ now: day, hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0, healNotBefore: new Date(day.getTime() + 60_000) }).join(",") === ""
+      && planMirrorWork({ now: day, hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0, healNotBefore: new Date(day.getTime() - 1) }).join(",") === "heal");
+    ok("no heal without a mark, or when no full run is due", !planMirrorWork({ now: day, hasMark: false, fullDue: true, lastFullAt: null, lastCheckAt: dago(1), queuedRepulls: 0 }).includes("heal")
+      && !planMirrorWork({ now: day, hasMark: true, fullDue: false, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0 }).includes("heal"));
+    ok("in the slot a due full runs, never the heal", planMirrorWork({ now: new Date("2026-11-05T19:30:00Z"), hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0 }).join(",") === "full");
     ok("in the day with no mark nothing reads the whole year; the check and re-pulls still run", planMirrorWork({ now: day, hasMark: false, fullDue: false, lastFullAt: null, lastCheckAt: null, queuedRepulls: 1 }).join(",") === "check,repull");
-    ok("in the day an Owner's accepted drop still applies (it reads nothing from Tally)", planMirrorWork({ now: day, hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0, acceptedDrops: 1 }).join(",") === "apply_accepted");
+    ok("in the day an Owner's accepted drop still applies (it reads nothing from Tally), before the heal", planMirrorWork({ now: day, hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0, acceptedDrops: 1 }).join(",") === "apply_accepted,heal");
     const at = (hhmmIst: string) => { const [h, m] = hhmmIst.split(":").map(Number); const mins = (h * 60 + m - 330 + 1440) % 1440; return new Date(Date.UTC(2026, 10, 6, Math.floor(mins / 60), mins % 60)); };
     ok("the slot opens at 00:30 and closes before 05:00 India time", !inFullRunWindow(at("00:29")) && inFullRunWindow(at("00:30")) && inFullRunWindow(at("04:59")) && !inFullRunWindow(at("05:00")) && !inFullRunWindow(at("10:16")) && !inFullRunWindow(at("23:59")));
     ok("at 00:30 India time a due full runs", planMirrorWork({ now: at("00:30"), hasMark: true, fullDue: true, lastFullAt: dago(2), lastCheckAt: dago(1), queuedRepulls: 0 }).join(",") === "full");
+  }
+
+  H("THE HEAL BY DAY (owner, 4-Dec-2026; web migration 0399)");
+  {
+    /* Live 4-Dec-2026: a Payment created 15:42 and deleted 15:46 was Tally's newest voucher, so Tally fell below the mark and the mirror refused
+       every incremental for 6 hours and more. The agent hands Tally's key list to the database; the database decides. */
+    const keys: DayCheckVoucher[] = [{ k: "A", d: "2026-11-01", a: 90 }, { k: "B", d: "2026-11-04", a: 120 }];
+    const healCalls: { highest: number; vouchers: DayCheckVoucher[] }[] = [];
+    const withHeal = (answer: Record<string, any> | Error) => {
+      const f = fakeStore({ mark: 150 });
+      (f.store as any).healBelowMark = async (highest: number, vouchers: DayCheckVoucher[]) => { f.calls.push("heal"); healCalls.push({ highest, vouchers }); if (answer instanceof Error) throw answer; return answer; };
+      return f;
+    };
+    let f = withHeal({ state: "healed", mark_before: 150, mark_after: 130, gone: 1, repulls_queued: 1 });
+    let ft = fakeTally({}, { highest: 130, vouchers: keys });
+    const logs: string[] = [];
+    let h = await runHeal({ store: f.store, tally: ft.tally, log: (l) => logs.push(l) });
+    ok("one cheap read of Tally's key list, and no voucher read at all", ft.calls.join(",") === "highest", ft.calls.join(","));
+    ok("the database gets Tally's highest and every key, date and AlterID, and nothing else (no floor, no mark)",
+      healCalls.length === 1 && healCalls[0].highest === 130 && JSON.stringify(healCalls[0].vouchers) === JSON.stringify(keys) && f.calls.join("|") === "heal", f.calls.join("|"));
+    ok("healed: the report says so, with the re-pulls the database queued, and the log names the mark it lowered", h.state === "healed" && h.repullsQueued === 1 && h.error === null && logs.some((l) => /healed \(mark 150 to 130, 1 voucher\(s\) gone/.test(l)), logs.join(" | "));
+    f = withHeal({ state: "refused", reason: "differs_beyond_deletions" });
+    h = await runHeal({ store: f.store, tally: fakeTally({}, { highest: 130, vouchers: keys }).tally, log: () => {} });
+    ok("refused by the database (what a restore looks like): refused, with its reason; the full run stays due", h.state === "refused" && /differs_beyond_deletions/.test(h.error ?? ""), JSON.stringify(h));
+    f = withHeal(new Error("erp_sync_heal_below_mark: Could not find the function public.erp_sync_heal_below_mark(p_company_key, p_is_test, p_key, p_machine, p_tally_highest, p_vouchers) in the schema cache"));
+    const l2: string[] = [];
+    h = await runHeal({ store: f.store, tally: fakeTally({}, { highest: 130, vouchers: keys }).tally, log: (l) => l2.push(l) });
+    ok("0399 not applied yet: unavailable, never thrown, and the log says the mirror waits for the night", h.state === "unavailable" && l2.some((l) => /0399 not applied/.test(l)), JSON.stringify(h));
+    ok("the missing-function test knows PostgREST's words and nothing else", healMissing("PGRST202") && healMissing("Could not find the function public.erp_sync_heal_below_mark") && !healMissing("refused: the ERP mirror sync is off until go-live"));
+    f = withHeal(new Error("refused: the ERP mirror sync is off until go-live (erp_control live_claims)"));
+    h = await runHeal({ store: f.store, tally: fakeTally({}, { highest: 130, vouchers: keys }).tally, log: () => {} });
+    ok("any other error is failed, never healed", h.state === "failed" && /off until go-live/.test(h.error ?? ""));
+    f = withHeal({ state: "healed" });
+    const tNoKeys: MirrorTally = { ...fakeTally({}).tally, highest: async () => ({ alterId: 130, latestDate: null, count: 0, byDay: {} }) };
+    h = await runHeal({ store: f.store, tally: tNoKeys, log: () => {} });
+    ok("an AlterID read with no keys is failed and the database is not asked (nothing to compare)", h.state === "failed" && !f.calls.includes("heal"));
+    f = withHeal({ state: "healed" });
+    h = await runHeal({ store: f.store, tally: fakeTally({}, { highest: 130, failOn: "highest", vouchers: keys }).tally, log: () => {} });
+    ok("a failed Tally read is failed and the database is not asked", h.state === "failed" && !f.calls.includes("heal"));
+    const plain = fakeStore({ mark: 150 });
+    h = await runHeal({ store: plain.store, tally: fakeTally({}).tally, log: () => {} });
+    ok("a store with no heal: unavailable, and Tally is not even read", h.state === "unavailable" && plain.calls.length === 0);
+    ok("after a refusal the planner waits 30 minutes before asking again", HEAL_RETRY_MS === 30 * 60_000);
+    /* The database half: the proposed migration keeps every rule in the database. */
+    const sqlPath = join(dirname(fileURLToPath(import.meta.url)), "../../../MKCPWEB/web-dashboard/supabase/migrations/0399_erp_sync_heal_below_mark.sql");
+    if (!existsSync(sqlPath)) console.log("  - skipped (not a pass): the web repo is not beside this one, so migration 0399's text was not checked");
+    else {
+      const sql = readFileSync(sqlPath, "utf8");
+      ok("(web 0399) the heal refuses anything but deletions, caps them, lowers the mark only downward, and is service_role only",
+        /differs_beyond_deletions/.test(sql) && /too_many_gone/.test(sql) && /least\(m\.alter_id, p_tally_highest\)/.test(sql) && /tally_read_short/.test(sql)
+        && /revoke execute on function public\.erp_sync_heal_below_mark[^;]*from public, anon, authenticated/.test(sql) && /grant execute on function public\.erp_sync_heal_below_mark[^;]*to service_role/.test(sql));
+    }
   }
 
   H("AN OWNER'S ACCEPTED DROP (task 1-5, 0121)");

@@ -10,7 +10,7 @@ import { convertCompanies } from "./converters/convert.js";
 import { SyncOrchestrator } from "./services/syncOrchestrator.js";
 import { ChangeDetector } from "./services/changeDetector.js";
 import { SupabaseSync } from "./services/supabaseSync.js";
-import { RealtimeSync } from "./services/realtimeSync.js";
+import { RealtimeSync, realtimeSyncStart } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { setBeatCounterSource } from "./services/agentBeat.js";
 import { pushMirrorOn, setPushMirror, pushMirrorDrain } from "./services/pushMirror.js";
@@ -737,7 +737,7 @@ let primary: PrimaryHandle | null = null;
 let preflightReporter: PreflightReporter | null = null;
 
 /**
- * P2.1: the change watcher (OFF unless CHANGE_WATCHER=on, until gate G5 is proved on the dummy). It reads Tally's voucher counter every 3 s and,
+ * P2.1: the change watcher (on unless CHANGE_WATCHER=off, default on since 1.5.35, owner, 4-Dec-2026). It reads Tally's voucher counter every 3 s and,
  * when it moves, asks the old mirror (`realtime`) and the ERP mirror loop (`primary`) for one scan each. Both mirrors stand down their blind
  * voucher scans ONLY while the watcher is healthy (`watcherHealthy`: reads work); if reads fail for 5 minutes they go back to their own timed
  * scans, and return to being driven when reads work again. It reads only while something is listening, and stands down while anything else holds Tally.
@@ -754,7 +754,7 @@ function applyWatcherHealth(): void {
 }
 function startChangeWatcher(): void {
   if (watcher) return;
-  if (!changeWatcherOn()) { console.log("[watcher] CHANGE_WATCHER is not on: timed scans, exactly as before"); return; }
+  if (!changeWatcherOn()) { console.log("[watcher] CHANGE_WATCHER=off: timed scans, exactly as before"); return; }
   watcher = new ChangeWatcher({
     read: () => readCounters(TALLY, watchedCompany() ?? ""),
     expectName: watchedCompany,
@@ -768,12 +768,12 @@ function startChangeWatcher(): void {
   setBeatCounterSource(() => watcher?.status.counters?.vouchers ?? null);   // P2.8: the office PC's beat carries the last counter this watcher read
 }
 /**
- * P2.7: a pushed voucher shows at once (OFF unless PUSH_MIRROR_NOW=on). safePush, after its read-back, writes that one voucher into the old
+ * P2.7: a pushed voucher shows at once (on unless PUSH_MIRROR_NOW=off, default on since 1.5.35). safePush, after its read-back, writes that one voucher into the old
  * mirror through the sync's own `syncVouchers`, and tells the change watcher so the counter move is not scanned twice. Only for the company the
  * old mirror keeps, and only with a live client: with none, nothing is written and nothing is credited to the watcher.
  */
 function startPushMirror(): void {
-  if (!pushMirrorOn()) { console.log("[push-mirror] PUSH_MIRROR_NOW is not on: a pushed voucher waits for the next scan, exactly as before"); return; }
+  if (!pushMirrorOn()) { console.log("[push-mirror] PUSH_MIRROR_NOW=off: a pushed voucher waits for the next scan, exactly as before"); return; }
   /* A voucher's mirror write that is already on the wire gets up to 3 s to finish before the process ends (otherwise the scan brings it in). Registered only
      with the switch on, so with it off nothing about ending the process changes. */
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
@@ -797,7 +797,7 @@ process.on("exit", () => { try { watcher?.stop(); } catch { /* the process is en
 
 
 /**
- * P2.2: the deletion check (OFF unless DELETION_CHECK=on). A deletion moves the counter by 2 but Tally cannot name what went, so it is found by comparing Tally's trimmed voucher list with
+ * P2.2: the deletion check (on unless DELETION_CHECK=off, default on since 1.5.35; DELETION_CHECK=dryrun never prunes). A deletion moves the counter by 2 but Tally cannot name what went, so it is found by comparing Tally's trimmed voucher list with
  * the old mirror's rows (deletionCheck.ts). It runs right after a counter-triggered scan (the realtime scan listener, only while the watcher is
  * healthy), every 5 minutes in office hours, and after the nightly sync; never while anything else holds Tally; one at a time.
  */
@@ -805,7 +805,7 @@ let deletion: DeletionChecker | null = null;
 function startDeletionCheck(): void {
   if (deletion) return;
   const mode = deletionCheckMode();
-  if (mode === "off") { console.log("[deletion] DELETION_CHECK is not on: deletions wait for the nightly sync, exactly as before"); return; }
+  if (mode === "off") { console.log("[deletion] DELETION_CHECK=off: deletions wait for the nightly sync, exactly as before"); return; }
   if (mode === "dryrun") console.log("[deletion] DELETION_CHECK=dryrun: it will find and log what it WOULD remove, and remove nothing");
   const company = () => realtime.getStatus().company;
   /* The one-day read the old mirror already has (syncVouchersOnly, daily): used only when a prune took a row it was not asked to, so that day comes back at once. */
@@ -1234,12 +1234,15 @@ if (process.env.PUSH_AGENT_ENABLED === "true" && !primaryModeOn()) {   // D-M.25
 }
 
 /**
- * Near-real-time pull. Off unless explicitly enabled, because it costs time on
- * Tally's single-threaded port (~4s per voucher scan) and that is time a person
- * working in Tally would otherwise have.
+ * Near-real-time pull. It costs time on Tally's single-threaded port (~4s per voucher scan), so before 1.5.36 it was off unless
+ * REALTIME_SYNC_ENABLED=true. Owner, 4-Dec-2026: it also starts whenever the change watcher is on (the default since 1.5.35), because the watcher
+ * reads only while a mirror listens and its nudges turn the blind 30 s scans into one scan per real change. REALTIME_SYNC_ENABLED=false still
+ * keeps it off, and a sandbox copy or an offline machine is never started on the watcher's say-so (realtimeSyncStart).
  */
-if (process.env.REALTIME_SYNC_ENABLED === "true") {
-  void realtime.start();
+{
+  const rs = realtimeSyncStart();
+  if (rs.start) void realtime.start();
+  console.log(`[realtime] ${rs.start ? "starting" : "not started"}: ${rs.why}`);
 }
 
 /** Something likely changed (a push landed, a person pressed Sync): check vouchers on the next tick and go back to the fast rate. */
@@ -1251,8 +1254,8 @@ app.get("/api/realtime/status", (_req, res) => res.json({ ...realtime.getStatus(
 
 app.post("/api/realtime/start", async (_req, res) => {
   await realtime.start();
-  startChangeWatcher();                      // only when CHANGE_WATCHER=on; no-op if already running
-  startDeletionCheck();                      // only when DELETION_CHECK=on; no-op if already running
+  startChangeWatcher();                      // unless CHANGE_WATCHER=off; no-op if already running
+  startDeletionCheck();                      // unless DELETION_CHECK=off; no-op if already running
   res.json(realtime.getStatus());
 });
 

@@ -37,6 +37,8 @@
  * `safetyMs` (30 minutes) has passed since the last one. Masters keep their own cheap per-tick poll (0.12 s; the master counter AltMstId is
  * not proved, see tallyCounters.ts). A nudge runs its scan at once instead of waiting for the next 30 s tick.
  * `setWatched(false)`, or never calling it (CHANGE_WATCHER=off), is today's timed behaviour exactly.
+ * Owner, 4-Dec-2026: a scan a voucher-counter nudge asked for skips the masters check that used to come first (it only delayed the scan); the
+ * masters poll stays on every interval tick.
  */
 import { tallyPost } from "../tally.js";
 import { convertCompanies } from "../converters/convert.js";
@@ -47,7 +49,26 @@ import type { SyncOrchestrator } from "./syncOrchestrator.js";
 import type { SupabaseSync } from "./supabaseSync.js";
 import type { AlterIdSnapshot } from "../types.js";
 import { mirrorVoucherWatermark, resolveVoucherCursor, type CursorSource } from "./syncCursor.js";
-import type { Side } from "./changeWatcher.js";
+import { changeWatcherOn, type Side } from "./changeWatcher.js";
+
+/**
+ * Whether the agent starts this loop at boot (owner, 4-Dec-2026). Before 1.5.36 it started only with REALTIME_SYNC_ENABLED=true, so on the office PC
+ * (1.5.35, the change watcher on by default) the watcher had nothing to drive: it reads only while a mirror is listening. Now:
+ *   - REALTIME_SYNC_ENABLED=true: started, exactly as before;
+ *   - REALTIME_SYNC_ENABLED set to false, off, 0 or no: never started (the explicit "no" wins);
+ *   - unset or anything else: started when the change watcher is on (CHANGE_WATCHER is not off), unless this machine is a sandbox copy
+ *     (MKCP_TALLY_ROLE=sandbox) or offline (MKCP_OFFLINE=true): a copy of the books must never be scanned on its own say-so (tallyRole.ts).
+ * Pure: reads only the env it is given.
+ */
+export function realtimeSyncStart(env: Record<string, string | undefined> = process.env): { start: boolean; why: string } {
+  const raw = (env.REALTIME_SYNC_ENABLED ?? "").trim().toLowerCase();
+  if (raw === "true") return { start: true, why: "REALTIME_SYNC_ENABLED=true" };
+  if (["false", "off", "0", "no"].includes(raw)) return { start: false, why: `REALTIME_SYNC_ENABLED=${raw}` };
+  if (!changeWatcherOn(env)) return { start: false, why: "REALTIME_SYNC_ENABLED is not set and CHANGE_WATCHER is off" };
+  if ((env.MKCP_TALLY_ROLE ?? "").trim().toLowerCase() === "sandbox") return { start: false, why: "this machine is a sandbox copy (MKCP_TALLY_ROLE=sandbox); set REALTIME_SYNC_ENABLED=true to scan it anyway" };
+  if ((env.MKCP_OFFLINE ?? "").trim().toLowerCase() === "true") return { start: false, why: "MKCP_OFFLINE=true" };
+  return { start: true, why: "the change watcher is on (REALTIME_SYNC_ENABLED is not set)" };
+}
 
 /**
  * Tuning. Read at CONSTRUCTION, not at import — module-level env constants
@@ -116,8 +137,10 @@ export interface RealtimeStatus {
   voucherChecksBy: { timed: number; trigger: number; safety: number };
 }
 
-/** A scan asked for, waiting for its turn (watched mode). */
-interface Pending { vouchers: boolean }
+/** A scan asked for, waiting for its turn (watched mode). `masters`: a nudge that may mean masters moved too ("masters" or "both"). */
+interface Pending { vouchers: boolean; masters?: boolean }
+/** What started a tick: the interval timer, a nudge, or the retry of a nudge that could not start (Tally busy, a scan in flight). */
+type TickSource = "timer" | "nudge" | "kick";
 /** How soon a nudged scan that could not start (Tally busy, a scan in flight) is tried again. */
 const KICK_RETRY_MS = 1_500;
 
@@ -184,7 +207,7 @@ export class RealtimeSync {
   private clearKick(): void { if (this.kickTimer) clearTimeout(this.kickTimer); this.kickTimer = null; }
   private scheduleKick(ms: number): void {
     this.clearKick();
-    this.kickTimer = setTimeout(() => { this.kickTimer = null; void this.tick(); }, ms);
+    this.kickTimer = setTimeout(() => { this.kickTimer = null; void this.tick("kick"); }, ms);
     this.kickTimer.unref?.();
   }
 
@@ -249,7 +272,8 @@ export class RealtimeSync {
     if (this.watched) {
       if (!this.timer) return;                      // not running: there is no cursor to scan above
       if (side !== "masters") this.pending.vouchers = true;
-      void this.tick();
+      if (side !== "vouchers") this.pending.masters = true;
+      void this.tick("nudge");
       return;
     }
     this.idleVoucherChecks = 0;
@@ -264,9 +288,9 @@ export class RealtimeSync {
   }
 
   /** One look at Tally. Background work: each of its requests waits while a push holds Tally (tallyBusy.ts), and a push waits for the one on the wire. */
-  private tick(): Promise<void> { return runAsBackground(() => this.tickNow()); }
+  private tick(source: TickSource = "timer"): Promise<void> { return runAsBackground(() => this.tickNow(source)); }
 
-  private async tickNow(): Promise<void> {
+  private async tickNow(source: TickSource = "timer"): Promise<void> {
     // Never let two ticks overlap: the port is single-threaded, and a queued
     // second scan would simply make the first one slower.
     if (this.inFlight || !this.company || !this.cursor) return;
@@ -287,8 +311,10 @@ export class RealtimeSync {
     let asked: Pending = { vouchers: false };
     let safetyVouchers = false;
     let triggeredScanDone = false;
+    let askedMasters = false;
     if (this.watched) {
       asked = { vouchers: this.pending.vouchers || this.retryNext.vouchers };
+      askedMasters = !!this.pending.masters;
       this.pending = { vouchers: false };
       this.retryNext = { vouchers: false };
       safetyVouchers = !asked.vouchers && this.now() - this.lastVoucherScanAt >= this.opts.safetyMs;
@@ -296,7 +322,11 @@ export class RealtimeSync {
     try {
       const maxTicks = Math.ceil(this.opts.voucherMaxEveryMs / Math.max(1, this.opts.tickMs));
 
-      const mastersMoved = this.ticks >= this.mastersRetryTick
+      /* Owner, 4-Dec-2026: a voucher scan the voucher counter asked for (a watcher nudge, or the retry of one) goes straight to the vouchers. The
+         masters check before it (about 0.12 s, plus a refresh when a master moved) only delayed the scan a person is waiting for; masters keep their
+         own per-tick poll on the interval timer, and a nudge that names masters ("masters" or "both") still checks them. Timed mode is untouched. */
+      const skipMasters = this.watched && source !== "timer" && asked.vouchers && !askedMasters;
+      const mastersMoved = !skipMasters && this.ticks >= this.mastersRetryTick
         && await this.detector.mastersChangedSince(this.tallyUrl, this.company, this.cursor);
       if (mastersMoved) {
         console.log("[realtime] masters changed — refreshing");
