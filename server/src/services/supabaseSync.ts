@@ -438,40 +438,6 @@ export class SupabaseSync {
         }
       }
 
-      /* ── Say WHICH vouchers moved (Phase 4.2) ────────────────────────────
-         Emitted AFTER the upsert, never before: a client that reacts instantly
-         must not be sent looking for a row that has not landed. Never throws,
-         and stays silent above a ceiling — a full sync rewrites every voucher,
-         and 2,792 individual hints would cost more than the single reload they
-         were meant to replace. A client that misses or ignores all of this does
-         exactly what it does today. See services/mirrorSignal.ts. */
-      const candidates = vouchers.map((v: any) => ({
-        table: "tally_vouchers",
-        pk: String(v.guid),
-        // Upserts, so an existing voucher is an update and a new one an
-        // insert — indistinguishable from here, and the client treats both
-        // the same way (fetch that row). "update" is the honest label for
-        // "this row now differs from what you hold".
-        op: "update" as const,
-        version: typeof v.alter_id === "number" ? v.alter_id : null,
-      }));
-
-      /* Drop the ones whose AlterID did not move since the mirror row we just
-         overwrote. A pass re-emitting its whole window was producing 4,918
-         signals for 106 vouchers in 24 h (measured 15-Sep-2026); replayed
-         against those rows this leaves 115. Nothing is dropped on any weaker
-         evidence than "both AlterIDs are numbers and they are equal" — see
-         selectMovedChanges. */
-      const selection = selectMovedChanges(candidates, priorAlterIds ?? new Map());
-
-      const signal = await emitMirrorChanges(this.client, company, selection.emit);
-      if (selection.unchangedAlterId.length > 0 || signal.suppressed || signal.emitted === 0) {
-        console.log(
-          `[Supabase] mirror signals: ${describeSelection(selection)}` +
-          `${priorAlterIds ? "" : " [no pre-image available — nothing deduped]"} → ${signal.note}`
-        );
-      }
-
       /* H-2: list what is new or edited in Tally, with old and new totals (changeEvents.ts). Only when the before-read worked. */
       if (prior) {
         const before = new Map<string, PriorVoucher>();
@@ -502,8 +468,10 @@ export class SupabaseSync {
       // Replace child rows for these vouchers atomically per chunk (#112): one RPC
       // per 100 vouchers deletes and re-inserts in a single transaction, so a
       // failure cannot leave a voucher with its children deleted and not re-inserted.
+      const childFailed: Set<string> = new Set();
       if (rewriteGuids.size > 0) {
         const childRes = await this.replaceVoucherChildren(company, Array.from(rewriteGuids), ledgerEntries, inventoryEntries);
+        for (const g of childRes.failedGuids) childFailed.add(String(g));
         if (childRes.failedGuids.length > 0) {
           // The header was upserted above with its new alter_id. Its children did not land,
           // so un-stamp it: the next incremental pass must re-pull it instead of treating it as synced.
@@ -512,6 +480,50 @@ export class SupabaseSync {
           console.error(`[Supabase] ${msg}`);
           errors.push(msg);
         }
+      }
+
+      /* ── Say WHICH vouchers moved (Phase 4.2) ────────────────────────────
+         Emitted AFTER the header upsert AND after the child rows (ledger and
+         inventory lines) are written, never before: a client that reacts
+         instantly must not be sent looking for a row, or for lines, that have
+         not landed. Web live pages patch about 400 ms after a signal and read
+         the voucher's ledger lines then, so a signal sent between the header
+         and the lines made them patch a voucher with its old lines (audit,
+         owner approved the order, 4-Dec-2026). A voucher whose lines could not
+         be replaced (`childFailed`, header un-stamped above) is not announced:
+         the next pass re-pulls it and announces it then. A partial voucher
+         (lines kept as stored) is announced as before. Never throws, and stays
+         silent above a ceiling: a full sync rewrites every voucher, and 2,792
+         individual hints would cost more than the single reload they were
+         meant to replace. A client that misses or ignores all of this does
+         exactly what it does today. See services/mirrorSignal.ts. */
+      const candidates = vouchers
+        .filter((v: any) => !childFailed.has(String(v.guid)))
+        .map((v: any) => ({
+          table: "tally_vouchers",
+          pk: String(v.guid),
+          // Upserts, so an existing voucher is an update and a new one an
+          // insert, indistinguishable from here, and the client treats both
+          // the same way (fetch that row). "update" is the honest label for
+          // "this row now differs from what you hold".
+          op: "update" as const,
+          version: typeof v.alter_id === "number" ? v.alter_id : null,
+        }));
+
+      /* Drop the ones whose AlterID did not move since the mirror row we just
+         overwrote. A pass re-emitting its whole window was producing 4,918
+         signals for 106 vouchers in 24 h (measured 15-Sep-2026); replayed
+         against those rows this leaves 115. Nothing is dropped on any weaker
+         evidence than "both AlterIDs are numbers and they are equal"; see
+         selectMovedChanges. */
+      const selection = selectMovedChanges(candidates, priorAlterIds ?? new Map());
+
+      const signal = await emitMirrorChanges(this.client, company, selection.emit);
+      if (selection.unchangedAlterId.length > 0 || signal.suppressed || signal.emitted === 0) {
+        console.log(
+          `[Supabase] mirror signals: ${describeSelection(selection)}` +
+          `${priorAlterIds ? "" : " [no pre-image available, nothing deduped]"} → ${signal.note}`
+        );
       }
 
       // Remove vouchers deleted or converted in Tally — but ONLY within the date
@@ -530,6 +542,7 @@ export class SupabaseSync {
       // cycle — do not resurrect an unmeta'd voucher push without pruning.
       let deleted = 0;
       let guardRefusals = 0; // #117: prunes the mass-deletion guard refused this run; surfaced in the summary
+      let prunedForSignal: any[] | null | undefined; // per-day prune: the orphans read before it, announced once their removal is confirmed (below)
       if (meta?.pruneDays?.length) {
         // Per-day prune: each successfully-pulled day is authoritative for itself,
         // so deletions (incl. old Delivery Notes) clear even if other days failed.
@@ -545,6 +558,7 @@ export class SupabaseSync {
         } else if (r.deleted > 0) {
           console.log(`[Supabase] change list: ${r.deleted} voucher(s) removed but the list could not say which; not listed`);
         }
+        if (!r.guardTripped && r.deleted > 0) prunedForSignal = orphans;
         if (r.guardTripped) {
           guardRefusals++;
           const msg = `Mass-deletion guard refused per-day prune across ${meta.pruneDays.length} day(s) — ` +
@@ -574,6 +588,8 @@ export class SupabaseSync {
         // Clean up child rows whose parent was just deleted.
         await this.cleanupOrphanEntries(company);
       }
+      // Delete signals for the per-day prune, after the rows and their lines are gone (owner, 4-Dec-2026; see signalPrunedVouchers).
+      if (prunedForSignal !== undefined) await this.signalPrunedVouchers(company, prunedForSignal, deleted);
 
       const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
       console.log(
@@ -1241,6 +1257,41 @@ export class SupabaseSync {
       console.log(`[Supabase] deletion check: ${removed.length} voucher(s) removed; ${signal.note}`);
     }
     return { removed, held, collateral, note: removed.length ? `${removed.length} removed` : "nothing removed" };
+  }
+
+  /**
+   * Delete signals for the per-day prune of `syncVouchers` (owner, 4-Dec-2026). Before this only the deletion check (P2.2, `pruneDeletedVouchers`)
+   * announced a delete; a voucher removed by a scan's per-day prune wrote its change-list line and a `tally_sync_history` row with `deleted` above 0,
+   * but no `mirror_change_signal`, so every open web tab fell back to a full reload of about 3.5 MB (live, 4-Dec-2026 15:46:04 IST: a Payment was
+   * pruned, row_counts.deleted=1, no delete signal). Same shape as the deletion check: one `op: "delete"` row per GUID on `tally_vouchers`.
+   *
+   * Only GUIDs CONFIRMED removed are announced: the orphans read before the prune, read again now, and only those no longer in the mirror. When the
+   * orphans could not be read (null, or above EVENT_CEILING) or the re-read fails, nothing is announced and the web reloads as before (a signal is a
+   * hint, never the truth; see mirrorSignal.ts). Never throws.
+   */
+  private async signalPrunedVouchers(company: string, orphans: any[] | null, deletedCount: number): Promise<void> {
+    if (!this.client) return;
+    if (!orphans || orphans.length === 0) {
+      console.log(`[Supabase] mirror signals: ${deletedCount} voucher(s) pruned but the mirror could not say which; no delete signal (clients reload)`);
+      return;
+    }
+    try {
+      const named = orphans.filter((o) => typeof o?.guid === "string" && o.guid.length > 0);
+      const still = await this.mirrorVoucherDetails(company, named.map((o) => String(o.guid)));
+      if (!still) {
+        console.log(`[Supabase] mirror signals: ${deletedCount} voucher(s) pruned but the removal could not be confirmed; no delete signal (clients reload)`);
+        return;
+      }
+      const left = new Set(still.map((x) => String(x.guid)));
+      const gone = named.filter((o) => !left.has(String(o.guid)));
+      if (gone.length === 0) return;
+      const signal = await emitMirrorChanges(this.client, company, gone.map((o) => ({
+        table: "tally_vouchers", pk: String(o.guid), op: "delete" as const, version: typeof o.alter_id === "number" ? o.alter_id : null,
+      })));
+      console.log(`[Supabase] mirror signals: ${gone.length} pruned voucher(s) announced as deleted; ${signal.note}`);
+    } catch (e: any) {
+      console.warn(`[Supabase] mirror signals: delete signal for pruned vouchers skipped (${e?.message || e})`);
+    }
   }
 
   /** The mirror rows on these days (YYYYMMDD) that the pull did not bring back: what the per-day prune will remove. Null when it
