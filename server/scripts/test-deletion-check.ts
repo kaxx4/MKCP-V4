@@ -24,12 +24,14 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import * as http from "node:http";
 import * as net from "node:net";
+/* The four live-sync switches are on by default since 1.5.35 (owner, 4-Dec-2026); this suite was written for the old default, so it sets them off on purpose and turns one on only where a case says so. */
 
 // ── Purity: no Supabase, no real sockets ──────────────────────────────────────────
 process.env.MKCP_OFFLINE = "true";
 for (const k of Object.keys(process.env)) {
   if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_|ALLOW_BIG_PRUNE)/.test(k) || k === "DELETION_CHECK") delete process.env[k];
 }
+for (const k of ["CHANGE_WATCHER", "DELETION_CHECK", "PUSH_HOLD", "PUSH_MIRROR_NOW"]) process.env[k] = "off";
 // A laptop set to another zone must not change office hours: the whole run pretends to be in New York, so a local-time shortcut cannot pass.
 process.env.TZ = "America/New_York";
 const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
@@ -108,9 +110,10 @@ async function main(): Promise<void> {
 
   // ═══ 1. The pieces ══════════════════════════════════════════════════════════════
   section("1. THE PIECES: OFF BY DEFAULT, OFFICE HOURS IN INDIA TIME");
-  ok("DELETION_CHECK unset: OFF (it ships dark, like the change watcher it builds on)", !dc.deletionCheckOn({}));
-  ok("empty, off, 1, true, yes, enabled: all off; only `on` turns it on", ["", "off", "1", "true", "yes", "enabled"].every((v) => !dc.deletionCheckOn({ DELETION_CHECK: v })) && dc.deletionCheckOn({ DELETION_CHECK: " ON " }));
-  ok("the real environment of this run has it unset, so off", !dc.deletionCheckOn());
+  /* Owner, 4-Dec-2026 (1.5.35): on by default; only an explicit off turns it off, dryrun stays a dry run. */
+  ok("DELETION_CHECK unset: ON (owner, 4-Dec-2026)", dc.deletionCheckOn({}));
+  ok("off (any case) is off; empty, 1, true, yes, enabled and on are on", [" off ", "OFF"].every((v) => !dc.deletionCheckOn({ DELETION_CHECK: v })) && ["", "1", "true", "yes", "enabled", " ON "].every((v) => dc.deletionCheckOn({ DELETION_CHECK: v })));
+  ok("this run sets it off on purpose, so off", !dc.deletionCheckOn());
   ok("the defaults: a cap of 20, an 80 % floor, a 5-minute interval", OPTS.cap === 20 && OPTS.floor === 0.8 && OPTS.intervalMs === 300_000);
   const ist = (h: number, m = 0) => new Date(Date.UTC(2026, 10, 12, h, m) - 330 * 60_000);   // the UTC instant that is h:m in India
   ok("08:59 India time is not office hours", !dc.inOfficeHours(ist(8, 59)));
@@ -597,7 +600,7 @@ async function main(): Promise<void> {
       busy: () => false, now: () => new Date(), setTimer: () => 0, clearTimer: () => {}, log: () => {},
     }, OPTS);
     bgc.start(); bgc.request("scan"); await flush(); bgc.stop();
-    if (holdWas === undefined) delete process.env.PUSH_HOLD; else process.env.PUSH_HOLD = holdWas;
+    process.env.PUSH_HOLD = holdWas ?? "off";
     const idx = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
     loud();
     ok("the deletion check runs as background work, never inside a push's hold", bg === true && heldCtx === false, `bg=${bg} hold=${heldCtx}`);
@@ -696,7 +699,7 @@ async function main(): Promise<void> {
     const index = readFileSync(join(here, "..", "src", "index.ts"), "utf8");
     ok("index.ts starts it only through startDeletionCheck, which returns unless DELETION_CHECK is on or dryrun", /function startDeletionCheck\(\)[\s\S]{0,200}if \(mode === "off"\)[\s\S]{0,160}return;/.test(index));
     ok("its busy flag is the watcher's (isTallyBusy, a held push, the old mirror scan, the primary loops)", /deletion = new DeletionChecker\(\{[\s\S]{0,520}isTallyBusy\(\) \|\| isPushHeld\(\) \|\| realtime\.isBusy\(\) \|\| !!primary\?\.isBusy\(\)/.test(index));
-    ok("the change watcher module is untouched in what it asks for (still no write, no new request)", cw.changeWatcherOn({}) === false);
+    ok("the change watcher module's switch reads only CHANGE_WATCHER (off is off, unset is on since 4-Dec-2026)", cw.changeWatcherOn({ CHANGE_WATCHER: "off" }) === false && cw.changeWatcherOn({}) === true);
   }
 
   // ═══ 7. The review's findings ═══════════════════════════════════════════════════
@@ -705,7 +708,7 @@ async function main(): Promise<void> {
   const tallyOf = (rows: Row[], extra: Partial<TallyState> = {}): TallyState => ({ rows, vch: 9, name: CO, sent: [], failList: false, bumpOnList: false, ...extra });
 
   // 5. dry run
-  ok("DELETION_CHECK modes: unset, empty, off, anything else is off; `on`; `dryrun`", ["", "off", "1", "true", "dry", "enabled"].every((v) => dc.deletionCheckMode({ DELETION_CHECK: v }) === "off") && dc.deletionCheckMode({ DELETION_CHECK: " ON " }) === "on" && dc.deletionCheckMode({ DELETION_CHECK: "DryRun" }) === "dryrun" && dc.deletionCheckMode({}) === "off");
+  ok("DELETION_CHECK modes: off is off; `dryrun` is a dry run; unset, empty, on and anything else are on", dc.deletionCheckMode({ DELETION_CHECK: " Off " }) === "off" && ["", "1", "true", "dry", "enabled", " ON "].every((v) => dc.deletionCheckMode({ DELETION_CHECK: v }) === "on") && dc.deletionCheckMode({ DELETION_CHECK: "DryRun" }) === "dryrun" && dc.deletionCheckMode({}) === "on");
   ok("dryrun is not `on`: deletionCheckOn stays false for it (it never prunes)", !dc.deletionCheckOn({ DELETION_CHECK: "dryrun" }));
   {
     const f = fake({ gone: GONE2 });

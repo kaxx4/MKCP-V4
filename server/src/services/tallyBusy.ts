@@ -45,7 +45,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 /** PUSH_HOLD=on turns the push hold on. Anything else (unset, empty, off) leaves the push path exactly as it was on 1.5.33. */
 export function pushHoldOn(env: Record<string, string | undefined> = process.env): boolean {
-  return (env.PUSH_HOLD ?? "").trim().toLowerCase() === "on";
+  /* Owner, 4-Dec-2026 (1.5.35): on by default, so the office PC needs no settings edit; only an explicit `off` turns it off. */
+  return (env.PUSH_HOLD ?? "").trim().toLowerCase() !== "off";
 }
 
 /* The context of one async flow. `hold` and `gate` carry a token that goes dead when the stretch or the step ends, so work that was started

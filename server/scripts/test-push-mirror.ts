@@ -26,10 +26,12 @@ import { fileURLToPath } from "node:url";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { guardScriptWrites } from "../src/services/scriptWriteGuard.js";
+/* The four live-sync switches are on by default since 1.5.35 (owner, 4-Dec-2026); this suite was written for the old default, so it sets them off on purpose and turns one on only where a case says so. */
 
 for (const k of Object.keys(process.env)) {
   if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k) || k === "CHANGE_WATCHER" || k === "PUSH_MIRROR_NOW") delete process.env[k];
 }
+for (const k of ["CHANGE_WATCHER", "DELETION_CHECK", "PUSH_HOLD", "PUSH_MIRROR_NOW"]) process.env[k] = "off";
 process.env.MKCP_OFFLINE = "true";
 process.env.MKCP_PRACTICE_COMPANY = "ZZ TEST CO";
 process.env.MKCP_PRACTICE_COMPANY_GUID = "ZZ-TEST-PRACTICE-GUID";
@@ -128,10 +130,11 @@ async function main(): Promise<void> {
 
   // ═══ 1. The pieces ══════════════════════════════════════════════════════════════
   section("1  THE PIECES: THE SWITCH AND THE READ-BACK AS A MESSAGE");
-  ok("PUSH_MIRROR_NOW unset: OFF (it ships dark until the dummy has timed push to visible)", !pm.pushMirrorOn({}));
-  ok("empty, off, 1, true, yes: all off", ["", "off", "1", "true", "yes"].every((v) => !pm.pushMirrorOn({ PUSH_MIRROR_NOW: v })));
+  /* Owner, 4-Dec-2026 (1.5.35): on by default; only an explicit off turns it off. */
+  ok("PUSH_MIRROR_NOW unset: ON (owner, 4-Dec-2026)", pm.pushMirrorOn({}));
+  ok("off is off; empty, 1, true, yes are on", !pm.pushMirrorOn({ PUSH_MIRROR_NOW: " OFF " }) && ["", "1", "true", "yes"].every((v) => pm.pushMirrorOn({ PUSH_MIRROR_NOW: v })));
   ok("PUSH_MIRROR_NOW=on and ' ON ': on", pm.pushMirrorOn({ PUSH_MIRROR_NOW: "on" }) && pm.pushMirrorOn({ PUSH_MIRROR_NOW: " ON " }));
-  ok("the real environment of this run: off", !pm.pushMirrorOn());
+  ok("this run sets it off on purpose, so off", !pm.pushMirrorOn());
 
   const block = (guid: string | null, extra = "") => `<VOUCHER REMOTEID="ZZ|1">${guid ? `<GUID>${guid}</GUID><MASTERID>9101</MASTERID>` : ""}<DATE>20261101</DATE><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME>` +
     `<VOUCHERNUMBER>ZZTEST1/1</VOUCHERNUMBER><PARTYLEDGERNAME>PARTY 042 CYCLE STORES</PARTYLEDGERNAME><NARRATION>ZZ TEST</NARRATION>` +

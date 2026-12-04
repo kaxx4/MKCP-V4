@@ -25,6 +25,8 @@ import { fileURLToPath } from "node:url";
 import * as http from "node:http";
 import * as net from "node:net";
 import { guardScriptWrites } from "../src/services/scriptWriteGuard.js";
+/* The four live-sync switches are on by default since 1.5.35 (owner, 4-Dec-2026); this suite was written for the old default, so it sets them off on purpose and turns one on only where a case says so. */
+for (const k of ["CHANGE_WATCHER", "DELETION_CHECK", "PUSH_HOLD", "PUSH_MIRROR_NOW"]) process.env[k] = "off";
 
 process.env.MKCP_OFFLINE = "true";
 for (const k of Object.keys(process.env)) {
@@ -497,8 +499,9 @@ async function main(): Promise<void> {
   quiet();
   {
     loud();
-    ok("PUSH_HOLD is on only for the word on (any case, spaces ignored)", [undefined, "", "off", "0", "1", "true", "yes", "onn"].every((v) => !busy.pushHoldOn({ PUSH_HOLD: v })) && ["on", "ON", " On "].every((v) => busy.pushHoldOn({ PUSH_HOLD: v })));
-    ok("with no environment at all it is off", !busy.pushHoldOn({}));
+    /* Owner, 4-Dec-2026 (1.5.35): on by default; only the word off (any case, spaces ignored) turns it off. */
+    ok("PUSH_HOLD is off only for the word off", ["off", "OFF", " Off "].every((v) => !busy.pushHoldOn({ PUSH_HOLD: v })) && [undefined, "", "0", "1", "true", "yes", "on", "ON"].every((v) => busy.pushHoldOn({ PUSH_HOLD: v })));
+    ok("with no environment at all it is on", busy.pushHoldOn({}));
     quiet();
     process.env.PUSH_HOLD = "off";
     try {

@@ -49,7 +49,8 @@ export const PUSH_MIRROR_TIMEOUT_MS = 8_000;
 
 /** True only when PUSH_MIRROR_NOW=on. Off by default until the dummy rig has timed push to visible. */
 export function pushMirrorOn(env: Record<string, string | undefined> = process.env): boolean {
-  return (env.PUSH_MIRROR_NOW ?? "").trim().toLowerCase() === "on";
+  /* Owner, 4-Dec-2026 (1.5.35): on by default, so the office PC needs no settings edit; only an explicit `off` turns it off. */
+  return (env.PUSH_MIRROR_NOW ?? "").trim().toLowerCase() !== "off";
 }
 
 export interface PushMirrorDeps {

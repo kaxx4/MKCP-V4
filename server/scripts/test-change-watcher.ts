@@ -32,6 +32,8 @@ process.env.MKCP_OFFLINE = "true";
 for (const k of Object.keys(process.env)) {
   if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_(TALLY_ROLE|PRACTICE_|PRIMARY_MODE|ERP_)/.test(k) || k === "CHANGE_WATCHER") delete process.env[k];
 }
+/* The four live-sync switches are on by default since 1.5.35 (owner, 4-Dec-2026); this suite was written for the old default, so it sets them off on purpose and turns one on only where a case says so. */
+for (const k of ["CHANGE_WATCHER", "DELETION_CHECK", "PUSH_HOLD", "PUSH_MIRROR_NOW"]) process.env[k] = "off";
 const REAL_SOCKET_ERROR = "REAL SOCKET ATTEMPTED: this test must never connect to Tally or Supabase";
 const refuseSocket = (): never => { throw new Error(REAL_SOCKET_ERROR); };
 (http as any).request = refuseSocket;
@@ -97,13 +99,14 @@ async function main(): Promise<void> {
 
   // ═══ 1. The pieces on their own ═════════════════════════════════════════════════
   section("1. THE PIECES: THE FLAG (OFF BY DEFAULT) AND THE BACK-OFF");
-  ok("CHANGE_WATCHER unset: OFF (it ships dark until G5 is proved on the dummy)", !changeWatcherOn({}));
-  ok("CHANGE_WATCHER empty: off", !changeWatcherOn({ CHANGE_WATCHER: "" }));
+  /* Owner, 4-Dec-2026 (1.5.35): on by default; only an explicit off turns it off. */
+  ok("CHANGE_WATCHER unset: ON (owner, 4-Dec-2026)", changeWatcherOn({}));
+  ok("CHANGE_WATCHER empty: on", changeWatcherOn({ CHANGE_WATCHER: "" }));
   ok("CHANGE_WATCHER=off: off", !changeWatcherOn({ CHANGE_WATCHER: "off" }));
   ok("CHANGE_WATCHER=on: on", changeWatcherOn({ CHANGE_WATCHER: "on" }));
   ok("CHANGE_WATCHER=ON with spaces: on", changeWatcherOn({ CHANGE_WATCHER: " ON " }));
-  ok("anything else is off (1, true, yes: it must be set to on, on purpose)", ["1", "true", "yes", "enabled"].every((v) => !changeWatcherOn({ CHANGE_WATCHER: v })));
-  ok("the real environment of this run has it unset, so off", !changeWatcherOn());
+  ok("anything but off is on (1, true, yes, enabled)", ["1", "true", "yes", "enabled"].every((v) => changeWatcherOn({ CHANGE_WATCHER: v })));
+  ok("this run sets it off on purpose (the timed-scan cases below are the old behaviour), so off", !changeWatcherOn());
   ok("back-off is 3, 6, 12, 24, 48, 60, 60 s", [1, 2, 3, 4, 5, 6, 7].map((n) => watcherBackoffMs(n, 3000, 60_000)).join() === "3000,6000,12000,24000,48000,60000,60000");
   ok("no failures: the normal 3 s gap", watcherBackoffMs(0, 3000, 60_000) === 3000);
   ok("the options default to 3 s poll, 3 s quiet, 15 s cap, 5 minutes to fall back", OPTS.pollMs === 3000 && OPTS.debounceMs === 3000 && OPTS.capMs === 15_000 && OPTS.fallbackMs === 300_000);

@@ -68,8 +68,9 @@ export const OWN_WRITE_HOLD_MS = 12_000;
 export const OWN_WRITE_TTL_MS = 20_000;
 
 /** True only when CHANGE_WATCHER=on. Read when the agent starts, never at import. Default off until gate G5 is proved on the dummy. */
+/** Owner, 4-Dec-2026 (1.5.35): on by default, so the office PC needs no settings edit; only an explicit `off` turns it off. */
 export function changeWatcherOn(env: Record<string, string | undefined> = process.env): boolean {
-  return (env.CHANGE_WATCHER ?? "").trim().toLowerCase() === "on";
+  return (env.CHANGE_WATCHER ?? "").trim().toLowerCase() !== "off";
 }
 
 export interface WatcherOptions {

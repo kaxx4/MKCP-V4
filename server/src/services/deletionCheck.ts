@@ -59,8 +59,9 @@ import { isRealGuidShape, type SupabaseSync } from "./supabaseSync.js";
  */
 export type DeletionMode = "off" | "on" | "dryrun";
 export function deletionCheckMode(env: Record<string, string | undefined> = process.env): DeletionMode {
+  /* Owner, 4-Dec-2026 (1.5.35): on by default, so the office PC needs no settings edit; only an explicit `off` turns it off. `dryrun` still means dry run. */
   const v = (env.DELETION_CHECK ?? "").trim().toLowerCase();
-  return v === "on" ? "on" : v === "dryrun" ? "dryrun" : "off";
+  return v === "off" ? "off" : v === "dryrun" ? "dryrun" : "on";
 }
 /** True only when DELETION_CHECK=on (a real prune). `dryrun` is not "on": it never prunes. */
 export function deletionCheckOn(env: Record<string, string | undefined> = process.env): boolean {
