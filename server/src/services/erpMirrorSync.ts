@@ -30,6 +30,10 @@
  *   incremental would read nothing and lose what changed. It is refused before
  *   any voucher read ("needs a full run"); the database records that a full
  *   run is due, and only a full run may lower the mark (0118, D-1-5.12).
+ *   Owner, 4-Dec-2026: outside the night slot the agent then asks the database
+ *   to heal by day (runHeal, web migration 0399, proposed): the database lowers
+ *   the mark and queues one-day re-pulls only when Tally's key list proves
+ *   every difference is a deleted voucher; anything else keeps the full run due.
  * - A read that cannot be trusted fails the run instead of reaching the swap:
  *   a voucher with no GUID (never a made-up key, G5), a date that did not
  *   parse, a full day's read holding another day's voucher, an empty ledger
@@ -564,6 +568,12 @@ export interface MirrorStore {
   acceptedRuns(): Promise<AcceptedRun[]>;
   /** Swap one accepted run. The database uses the run's own recorded AlterID read as the mark and passes no floor: this call cannot lower one. */
   swapAccepted(run: string): Promise<SwapResult>;
+  /**
+   * The heal by day (owner, 4-Dec-2026; web migration 0399, proposed): hand the database Tally's full key list and highest AlterID while a full run is
+   * due. The database alone decides: only when every difference is a mirror voucher Tally no longer holds does it queue one-day re-pulls for those
+   * days, lower the mark to Tally's highest (never raise it) and clear full_due. Optional: a store without it never heals.
+   */
+  healBelowMark?(tallyHighest: number, vouchers: DayCheckVoucher[]): Promise<Record<string, any>>;
 }
 
 /** One Owner acceptance waiting to be applied (migration 0121). */
@@ -641,6 +651,7 @@ export function supabaseMirrorStore(c: SupabaseClient, machine: string, key: str
     },
     /* The mark argument is required by the function but ignored for an accepted run: the database takes the run's own AlterID read. */
     swapAccepted: async (run) => call("erp_sync_swap", { p_run: run, p_mark_candidate: 0 }),
+    healBelowMark: async (tallyHighest, vouchers) => call("erp_sync_heal_below_mark", { p_company_key: companyKey, p_is_test: isTest, p_tally_highest: tallyHighest, p_vouchers: vouchers }),
   };
 }
 
@@ -669,6 +680,8 @@ export interface MirrorSyncReport {
   alarms?: MirrorAlarm[];
   /** D-M.281: types the guard would have held but an Owner's acknowledgement let through; the run pruned them, so the acknowledgement is used up. */
   released?: string[];
+  /** An incremental the database refused because Tally's highest AlterID is below the mark (it set full_due): the heal by day may follow. */
+  needsFullRun?: boolean;
   /** The biggest single staging request of this run (item 15): its rows and its bytes of JSON. */
   largestBatchRows?: number;
   largestBatchBytes?: number;
@@ -876,6 +889,7 @@ async function runMirror(opts: {
       if (res.state !== "refused" || res.reason !== "needs_full_run") throw new Error(`the database did not refuse an incremental below the mark (${JSON.stringify(res)})`);
       report.swap = res;
       report.state = "refused";
+      report.needsFullRun = true;
       await store.step(run.run_id, "refused: needs_full_run", "failed", null, null, res);
       log(`${kind} run ${run.run_id}: refused, needs a full run (Tally ${top.alterId}, mark ${run.mark})`);
       return report;
@@ -1065,7 +1079,54 @@ export async function applyAcceptedDrops(opts: { store: MirrorStore; log?: (line
   return out;
 }
 
-export type MirrorWork = "apply_accepted" | "full" | "incremental" | "check" | "repull";
+export interface HealReport { state: "healed" | "refused" | "unavailable" | "failed"; result: Record<string, any> | null; error: string | null; repullsQueued: number; tallyHighest: number | null }
+
+/** The database has no erp_sync_heal_below_mark yet (web migration 0399 not applied): PostgREST says it cannot find the function. */
+export function healMissing(msg: string): boolean {
+  return /PGRST202|could not find the function|function .*erp_sync_heal_below_mark.* does not exist/i.test(msg);
+}
+
+/**
+ * The heal by day (owner, 4-Dec-2026, chosen over a daytime full run). Live 4-Dec-2026: a Payment created at 15:42 and deleted at 15:46 was Tally's
+ * newest voucher, so Tally's highest AlterID fell below the mark; the incremental was refused ("needs a full run"), full_due was set, and the mirror
+ * refused every incremental for 6 hours and more, because a full run only starts from 00:30 to 05:00 (nightWindow.ts).
+ *
+ * This reads Tally's key list once (the same cheap AlterID read the nightly check uses; no voucher read) and hands it to the database
+ * (`erp_sync_heal_below_mark`, web migration 0399, proposed). The agent decides nothing and passes no floor: the database heals only when every
+ * difference is a mirror voucher Tally no longer holds (a restore or reload, which is what the "full run" rule guards against, shows up as other
+ * differences and is refused). Healed means: one-day re-pulls are queued for those days (each goes through the swap's per-day floor and prune rules,
+ * runRepull), the mark is lowered to Tally's highest when it was above it, and full_due is cleared, so the next incremental runs.
+ * Until 0399 is applied the call answers "unavailable" and the mirror waits for the night's full run, exactly as before. Never throws.
+ */
+export async function runHeal(opts: { store: MirrorStore; tally: MirrorTally; log?: (line: string) => void }): Promise<HealReport> {
+  const log = opts.log ?? ((l: string) => console.log(`[erpMirror] ${l}`));
+  if (!opts.store.healBelowMark) return { state: "unavailable", result: null, error: "this store has no heal", repullsQueued: 0, tallyHighest: null };
+  let tallyHighest: number | null = null;
+  try {
+    const top = await opts.tally.highest();
+    tallyHighest = top.alterId;
+    if (!top.vouchers) throw new Error("the AlterID read did not return the vouchers' keys, so there is nothing to compare");
+    const result = await opts.store.healBelowMark(top.alterId, top.vouchers.map(({ k, d, a }) => ({ k, d, a })));
+    const healed = result?.state === "healed";
+    const repullsQueued = Number(result?.repulls_queued ?? 0) || 0;
+    if (healed) log(`heal by day: healed (mark ${result?.mark_before} to ${result?.mark_after}, ${result?.gone ?? 0} voucher(s) gone from Tally, ${repullsQueued} day re-pull(s) queued)`);
+    else log(`heal by day: refused (${String(result?.reason ?? JSON.stringify(result))}); the full run stays due`);
+    return { state: healed ? "healed" : "refused", result: result ?? null, error: healed ? null : `refused: ${String(result?.reason ?? "no answer")}`, repullsQueued, tallyHighest };
+  } catch (e) {
+    const msg = (e as Error)?.message ?? String(e);
+    if (healMissing(msg)) {
+      log("heal by day: the database has no erp_sync_heal_below_mark yet (web migration 0399 not applied); the mirror waits for the night's full run");
+      return { state: "unavailable", result: null, error: msg, repullsQueued: 0, tallyHighest };
+    }
+    log(`heal by day failed: ${msg}`);
+    return { state: "failed", result: null, error: msg, repullsQueued: 0, tallyHighest };
+  }
+}
+
+export type MirrorWork = "apply_accepted" | "full" | "incremental" | "heal" | "check" | "repull";
+
+/** After a heal that was refused, failed or found no database function, the planner waits this long before asking again (owner, 4-Dec-2026). */
+export const HEAL_RETRY_MS = 30 * 60_000;
 
 /**
  * Pure: what the mirror runs next, in order (A7 weekly full, A11 nightly
@@ -1075,8 +1136,13 @@ export type MirrorWork = "apply_accepted" | "full" | "incremental" | "check" | "
  * nightly check when none ran for 20 hours, then any queued re-pulls. Nothing
  * in index.ts runs it until go-live. When an Owner has accepted a refused big
  * drop (acceptedDrops > 0) that comes first, before any run that would swap.
+ * When a full run is due outside the slot, the heal by day (runHeal) is asked
+ * instead of waiting, at most once per HEAL_RETRY_MS after a refusal (owner,
+ * 4-Dec-2026).
  */
-export function planMirrorWork(s: { now: Date; hasMark: boolean; fullDue: boolean; lastFullAt: Date | null; lastCheckAt: Date | null; queuedRepulls: number; acceptedDrops?: number }): MirrorWork[] {
+export function planMirrorWork(s: { now: Date; hasMark: boolean; fullDue: boolean; lastFullAt: Date | null; lastCheckAt: Date | null; queuedRepulls: number; acceptedDrops?: number;
+  /** The heal by day may not be asked before this time (the last one was refused, failed or found no function). Unset: it may. */
+  healNotBefore?: Date | null }): MirrorWork[] {
   const hours = (d: Date | null) => (d ? (s.now.getTime() - d.getTime()) / 3_600_000 : Infinity);
   const out: MirrorWork[] = [];
   /* An Owner's accepted drop goes first: it expires after 6 hours and is void if any other swap runs before it. */
@@ -1087,6 +1153,9 @@ export function planMirrorWork(s: { now: Date; hasMark: boolean; fullDue: boolea
   const wantFull = !s.hasMark || s.fullDue || hours(s.lastFullAt) >= 7 * 24;
   if (wantFull && inFullRunWindow(s.now)) out.push("full");
   else if (s.hasMark && !s.fullDue) out.push("incremental");
+  /* Owner, 4-Dec-2026: a full run flagged due outside the slot no longer just waits for the night. The heal by day asks the database (runHeal); it
+     heals only when every difference from Tally is a deleted voucher, and otherwise the full run stays due for the slot, as before. */
+  else if (s.hasMark && s.fullDue && !(s.healNotBefore && s.now.getTime() < s.healNotBefore.getTime())) out.push("heal");
   if (hours(s.lastCheckAt) >= 20) out.push("check");
   if (s.queuedRepulls > 0) out.push("repull");
   return out;
