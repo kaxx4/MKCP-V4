@@ -706,7 +706,7 @@ async function safePushHeld(
 
   const differences = [...diffStored(payload, mine), ...diffIdentity(payload, masters, mine)];
   /* P2.7: a Create that Tally created and the read-back matched is written into the old mirror at once, from what Tally returned (never from
-     what was sent). OFF unless PUSH_MIRROR_NOW=on installed the writer (pushMirror.ts). It sends nothing to Tally, never throws, and a failed
+     what was sent). On unless PUSH_MIRROR_NOW=off (default on since 1.5.35), which leaves the writer uninstalled (pushMirror.ts). It sends nothing to Tally, never throws, and a failed
      write only logs: the push result below is the same either way. It is started here and NOT waited for (a slow database must not slow a batch of
      pushes); the watcher has already been nudged by the time this line returns. An edit, a cancel or a delete wait for the normal scan. */
   if (differences.length === 0 && action === "Create" && !createBecameAlter) {

@@ -36,9 +36,9 @@
  * a voucher that was only just created). So the row carries `alter_id` null, not 0 (G7: not asked is not zero). The next scan that reads above
  * the cursor finds it unmatched, rewrites it in full and announces it; the cursor is not moved by this write. That scan is the floor.
  *
- * ── OFF by default ────────────────────────────────────────────────────────
- * `PUSH_MIRROR_NOW=on` starts it (`pushMirrorOn`, read when the agent starts, never at import). Off: safePush behaves exactly as before, the
- * hook below is never installed and `afterReadBack` returns at once.
+ * ── ON by default since 1.5.35 (owner, 4-Dec-2026) ────────────────────────
+ * It starts unless `PUSH_MIRROR_NOW=off` (`pushMirrorOn`, read when the agent starts, never at import). Off: safePush behaves exactly as before,
+ * the hook below is never installed and `afterReadBack` returns at once.
  */
 import { parseTallyBody } from "../tally.js";
 import { convertVouchers } from "../converters/convert.js";
@@ -47,7 +47,7 @@ import { voucherProblem } from "./voucherProblem.js";
 /** The longest the push waits for the mirror write. A write that is still running after this carries on by itself; the push goes on. */
 export const PUSH_MIRROR_TIMEOUT_MS = 8_000;
 
-/** True only when PUSH_MIRROR_NOW=on. Off by default until the dummy rig has timed push to visible. */
+/** True unless PUSH_MIRROR_NOW=off (on by default since 1.5.35, owner, 4-Dec-2026). */
 export function pushMirrorOn(env: Record<string, string | undefined> = process.env): boolean {
   /* Owner, 4-Dec-2026 (1.5.35): on by default, so the office PC needs no settings edit; only an explicit `off` turns it off. */
   return (env.PUSH_MIRROR_NOW ?? "").trim().toLowerCase() !== "off";
@@ -69,7 +69,7 @@ export interface PushMirrorDeps {
 }
 
 let installed: PushMirrorDeps | null = null;
-/** Install (or remove, with null) the one-voucher writer. Called once at start-up when PUSH_MIRROR_NOW=on. */
+/** Install (or remove, with null) the one-voucher writer. Called once at start-up unless PUSH_MIRROR_NOW=off. */
 export function setPushMirror(deps: PushMirrorDeps | null): void { installed = deps; }
 
 const inFlight = new Set<Promise<unknown>>();
