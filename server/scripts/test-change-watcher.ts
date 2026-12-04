@@ -107,6 +107,17 @@ async function main(): Promise<void> {
   ok("CHANGE_WATCHER=ON with spaces: on", changeWatcherOn({ CHANGE_WATCHER: " ON " }));
   ok("anything but off is on (1, true, yes, enabled)", ["1", "true", "yes", "enabled"].every((v) => changeWatcherOn({ CHANGE_WATCHER: v })));
   ok("this run sets it off on purpose (the timed-scan cases below are the old behaviour), so off", !changeWatcherOn());
+  /* Owner, 4-Dec-2026 (1.5.36): the old mirror loop starts whenever the watcher is on, unless REALTIME_SYNC_ENABLED says no; never on a copy. */
+  {
+    const rs = rtMod.realtimeSyncStart;
+    ok("old mirror loop: REALTIME_SYNC_ENABLED=true starts it, as before (even with the watcher off)", rs({ REALTIME_SYNC_ENABLED: "true", CHANGE_WATCHER: "off" }).start);
+    ok("old mirror loop: unset with the watcher on (the default): started", rs({}).start && rs({ CHANGE_WATCHER: "on" }).start);
+    ok("old mirror loop: REALTIME_SYNC_ENABLED=false, off, 0 or no keeps it off although the watcher is on", ["false", "off", "0", "no", " FALSE "].every((v) => !rs({ REALTIME_SYNC_ENABLED: v }).start));
+    ok("old mirror loop: unset with the watcher off: not started (exactly as before)", !rs({ CHANGE_WATCHER: "off" }).start);
+    ok("old mirror loop: a sandbox copy or an offline machine is never started on the watcher's say-so", !rs({ MKCP_TALLY_ROLE: "sandbox" }).start && !rs({ MKCP_OFFLINE: "true" }).start && /sandbox/.test(rs({ MKCP_TALLY_ROLE: "sandbox" }).why));
+    const idx = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/index.ts"), "utf8");
+    ok("index.ts asks realtimeSyncStart at boot, and the old \"only when =true\" test is gone", /const rs = realtimeSyncStart\(\);\s*if \(rs\.start\) void realtime\.start\(\);/.test(idx) && !/process\.env\.REALTIME_SYNC_ENABLED === "true"/.test(idx));
+  }
   ok("back-off is 3, 6, 12, 24, 48, 60, 60 s", [1, 2, 3, 4, 5, 6, 7].map((n) => watcherBackoffMs(n, 3000, 60_000)).join() === "3000,6000,12000,24000,48000,60000,60000");
   ok("no failures: the normal 3 s gap", watcherBackoffMs(0, 3000, 60_000) === 3000);
   ok("the options default to 3 s poll, 3 s quiet, 15 s cap, 5 minutes to fall back", OPTS.pollMs === 3000 && OPTS.debounceMs === 3000 && OPTS.capMs === 15_000 && OPTS.fallbackMs === 300_000);
@@ -458,6 +469,25 @@ async function main(): Promise<void> {
     loud();
     ok("a masters edit is found by the old per-tick masters poll (one refresh), with no voucher scan", tally.mastersPolls() - m3 === 1 && calls.masters - mc === 1 && tally.voucherScans().length === v3,
       `polls ${tally.mastersPolls() - m3}, refreshes ${calls.masters - mc}, vouchers ${tally.voucherScans().length - v3}`);
+    quiet();
+
+    /* Owner, 4-Dec-2026: a scan the voucher counter asked for goes straight to the vouchers; the masters check before it only delayed it. */
+    const v6 = tally.voucherScans().length, m6 = tally.mastersPolls(), mc6 = calls.masters;
+    tally.editMaster(); tally.editVoucher();
+    await clock.advance(12_000);
+    loud();
+    ok("a voucher-counter nudge runs its voucher scan with NO masters check before it (no masters poll, no refresh)",
+      tally.voucherScans().length - v6 === 1 && tally.mastersPolls() === m6 && calls.masters === mc6, `scans ${tally.voucherScans().length - v6}, polls ${tally.mastersPolls() - m6}, refreshes ${calls.masters - mc6}`);
+    quiet();
+    await interval(1);
+    loud();
+    ok("...and the master edited meanwhile is found by the next interval tick's own poll (one refresh)", tally.mastersPolls() - m6 === 1 && calls.masters - mc6 === 1, `polls ${tally.mastersPolls() - m6}, refreshes ${calls.masters - mc6}`);
+    quiet();
+    const m7 = tally.mastersPolls(), v7 = tally.voucherScans().length;
+    rt.nudge("both");
+    await flush();
+    loud();
+    ok("a nudge that names masters too (\"both\", a person's Sync now) still checks masters before its voucher scan", tally.mastersPolls() - m7 === 1 && tally.voucherScans().length - v7 === 1, `polls ${tally.mastersPolls() - m7}, scans ${tally.voucherScans().length - v7}`);
     quiet();
 
     // a person's Sync now

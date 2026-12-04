@@ -10,7 +10,7 @@ import { convertCompanies } from "./converters/convert.js";
 import { SyncOrchestrator } from "./services/syncOrchestrator.js";
 import { ChangeDetector } from "./services/changeDetector.js";
 import { SupabaseSync } from "./services/supabaseSync.js";
-import { RealtimeSync } from "./services/realtimeSync.js";
+import { RealtimeSync, realtimeSyncStart } from "./services/realtimeSync.js";
 import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { setBeatCounterSource } from "./services/agentBeat.js";
 import { pushMirrorOn, setPushMirror, pushMirrorDrain } from "./services/pushMirror.js";
@@ -1234,12 +1234,15 @@ if (process.env.PUSH_AGENT_ENABLED === "true" && !primaryModeOn()) {   // D-M.25
 }
 
 /**
- * Near-real-time pull. Off unless explicitly enabled, because it costs time on
- * Tally's single-threaded port (~4s per voucher scan) and that is time a person
- * working in Tally would otherwise have.
+ * Near-real-time pull. It costs time on Tally's single-threaded port (~4s per voucher scan), so before 1.5.36 it was off unless
+ * REALTIME_SYNC_ENABLED=true. Owner, 4-Dec-2026: it also starts whenever the change watcher is on (the default since 1.5.35), because the watcher
+ * reads only while a mirror listens and its nudges turn the blind 30 s scans into one scan per real change. REALTIME_SYNC_ENABLED=false still
+ * keeps it off, and a sandbox copy or an offline machine is never started on the watcher's say-so (realtimeSyncStart).
  */
-if (process.env.REALTIME_SYNC_ENABLED === "true") {
-  void realtime.start();
+{
+  const rs = realtimeSyncStart();
+  if (rs.start) void realtime.start();
+  console.log(`[realtime] ${rs.start ? "starting" : "not started"}: ${rs.why}`);
 }
 
 /** Something likely changed (a push landed, a person pressed Sync): check vouchers on the next tick and go back to the fast rate. */
