@@ -114,7 +114,7 @@ async function main(): Promise<void> {
   ok("DELETION_CHECK unset: ON (owner, 4-Dec-2026)", dc.deletionCheckOn({}));
   ok("off (any case) is off; empty, 1, true, yes, enabled and on are on", [" off ", "OFF"].every((v) => !dc.deletionCheckOn({ DELETION_CHECK: v })) && ["", "1", "true", "yes", "enabled", " ON "].every((v) => dc.deletionCheckOn({ DELETION_CHECK: v })));
   ok("this run sets it off on purpose, so off", !dc.deletionCheckOn());
-  ok("the defaults: a cap of 20, an 80 % floor, a 5-minute interval", OPTS.cap === 20 && OPTS.floor === 0.8 && OPTS.intervalMs === 300_000);
+  ok("the defaults: a cap of 20, an 80 % floor, a 30-minute interval (office PC lag, 5-Dec-2026)", OPTS.cap === 20 && OPTS.floor === 0.8 && OPTS.intervalMs === 1_800_000);
   const ist = (h: number, m = 0) => new Date(Date.UTC(2026, 10, 12, h, m) - 330 * 60_000);   // the UTC instant that is h:m in India
   ok("08:59 India time is not office hours", !dc.inOfficeHours(ist(8, 59)));
   ok("09:00 India time is", dc.inOfficeHours(ist(9, 0)));
@@ -504,7 +504,9 @@ async function main(): Promise<void> {
         return { state: s, reason: s === "ok" ? null : "scripted", listed: 0, mirrored: 0, missing: 0, lines: [], removed: s === "pruned" ? ["g"] : [], held: [], wouldRemove: [], byType: {}, collateral: [], reread: [], skippedNonGuid: 0 };
       },
       busy: o.busy ?? (() => false), active: o.active, log: (l) => logs.push(l), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
-    }, { ...OPTS, ...(o.opts ?? {}) });
+    /* The timer and gap tests below check the mechanism at the old 5-minute and 60 s settings; the defaults themselves (30 minutes, 10 minutes since
+       5-Dec-2026) are checked at the top. */
+    }, { ...OPTS, intervalMs: 300_000, minGapMs: 60_000, ...(o.opts ?? {}) });
     return { c, clock, runs, logs, maxInFlight: () => maxInFlight, hold: (h: boolean) => { hold = h; }, release: () => { gate?.(); gate = null; } };
   };
   {
@@ -895,7 +897,7 @@ async function main(): Promise<void> {
     loud();
     ok("a run that throws releases the flag (never left held)", !busyFlag.isTallyBusy() && c3.status.lastState === "failed");
     c3.stop();
-    ok("the 60 s minimum gap is the default for scan-triggered runs", OPTS.minGapMs === 60_000);
+    ok("the 10-minute minimum gap is the default for scan-triggered runs (office PC lag, 5-Dec-2026)", OPTS.minGapMs === 600_000);
     quiet();
   }
   loud();

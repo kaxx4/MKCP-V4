@@ -99,9 +99,11 @@ export function deletionOptions(env: Record<string, string | undefined> = proces
   return {
     cap: Math.floor(n(env.DELETION_CHECK_CAP, 20, 1)),
     floor: 0.8,
-    intervalMs: n(env.DELETION_CHECK_INTERVAL_MS, 5 * 60_000, 1_000),
+    /* Office PC lag (owner, 5-Dec-2026: "the agent is lagging up the Tally on office PC"): the list read holds Tally for about 7 s on the real books (4,197
+       vouchers), so it runs every 30 minutes when nothing asked, and at most once in 10 minutes after scans. A deleted voucher still leaves the web within 10 minutes. */
+    intervalMs: n(env.DELETION_CHECK_INTERVAL_MS, 30 * 60_000, 1_000),
     busyRetryMs: 5_000,
-    minGapMs: n(env.DELETION_CHECK_MIN_GAP_MS, 60_000, 0),
+    minGapMs: n(env.DELETION_CHECK_MIN_GAP_MS, 10 * 60_000, 0),
     refusalCooldownMs: 10 * 60_000,
     deferRetryMs: 10_000,
     deferMax: 6,

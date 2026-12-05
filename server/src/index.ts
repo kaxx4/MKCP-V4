@@ -759,7 +759,10 @@ function startChangeWatcher(): void {
     read: () => readCounters(TALLY, watchedCompany() ?? ""),
     expectName: watchedCompany,
     nudge: (side) => realtime.nudge(side),
-    kickMirror: () => primary?.nudgeMirror(),
+    /* Office PC lag (owner, 5-Dec-2026): an ERP mirror pass holds Tally for about 19 s on the real books (a 7 s read of every voucher for the highest AlterID,
+       then a 12 s filtered read), and it ran after every voucher saved. The web does not read that mirror until the tally_swap switch is on, so it keeps its
+       own 30-minute timer instead. ERP_MIRROR_KICK=on brings the kick back. */
+    kickMirror: process.env.ERP_MIRROR_KICK === "on" ? () => primary?.nudgeMirror() : undefined,
     busy: () => isTallyBusy() || isPushHeld() || realtime.isBusy() || !!primary?.isBusy(),
     active: () => watchedCompany() !== null && (realtime.getStatus().running || primary !== null),
     onHealth: (ok) => { watcherHealthy = ok; applyWatcherHealth(); },
