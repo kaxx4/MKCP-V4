@@ -135,6 +135,8 @@ export interface RealtimeStatus {
   watched: boolean;
   /** Voucher checks made, by what asked for them: "timed" (today's blind schedule), "trigger" (a counter move or a nudge), "safety". */
   voucherChecksBy: { timed: number; trigger: number; safety: number };
+  /** Voucher scans that read Tally once (the detail read only, sized by the watcher's counter) and twice (the change list first, as before). */
+  scanReads: { one: number; two: number };
 }
 
 /** A scan asked for, waiting for its turn (watched mode). `masters`: a nudge that may mean masters moved too ("masters" or "both"). */
@@ -164,7 +166,14 @@ export class RealtimeSync {
     skipped: { busy: 0, tooMany: 0 }, voucherChecks: 0, voucherWaitTicks: 0, lastError: null,
     cursorSource: null, cursorNote: null,
     watched: false, voucherChecksBy: { timed: 0, trigger: 0, safety: 0 },
+    scanReads: { one: 0, two: 0 },
   };
+  /* One read per change (owner, 5-Dec-2026). Every voucher create, edit or delete moves the watcher's counter (AltVchId) by at least 1, so the
+     counter's rise since the last scan that landed is an upper bound on how many vouchers can sit above the cursor. When that bound is known and
+     under the ceiling, a watched scan skips the change-list read and goes straight to the detail read, which costs the same filtered pass over
+     Tally's vouchers. Unknown (no watcher, first scan, a counter that went back, the cursor was reset): the change list first, as before. */
+  private counterSource: (() => number | null) | null = null;
+  private counterAtCursor: number | null = null;
   /* Watched mode (P2.1). `pending` is what nudges asked for; `retryNext` is what a failed scan wants again at the next tick (not at once, so a scan
      that keeps failing is never tried in a tight loop). */
   private watched = false;
@@ -213,6 +222,16 @@ export class RealtimeSync {
   /** P2.2: the deletion check asks to be told when a triggered voucher scan has finished. Null removes it. Never called in timed mode. */
   setScanListener(fn: (() => void) | null): void { this.onTriggeredScan = fn; }
 
+  /** The change watcher's last voucher counter, so a watched scan can read Tally once. Null removes it (every scan reads the change list first). */
+  setCounterSource(fn: (() => number | null) | null): void { this.counterSource = fn; this.counterAtCursor = null; }
+
+  /** How many vouchers can at most sit above the cursor, or null when that is not known. */
+  private changeBound(counterNow: number | null): number | null {
+    if (counterNow === null || this.counterAtCursor === null) return null;
+    const d = counterNow - this.counterAtCursor;
+    return d >= 0 ? d : null;   // a counter that went back (a restore, a reload) is never trusted
+  }
+
   private clearKick(): void { if (this.kickTimer) clearTimeout(this.kickTimer); this.kickTimer = null; }
   private scheduleKick(ms: number): void {
     this.clearKick();
@@ -253,6 +272,7 @@ export class RealtimeSync {
       const origin = resolveVoucherCursor(fromMirror, tallyNow.transactionId);
 
       this.cursor = { ...tallyNow, transactionId: origin.value };
+      this.counterAtCursor = null;   // the cursor may sit behind Tally (from the mirror): the first scan reads the change list to size the gap
       this.cursorSource = origin.source;
       this.detector.updateSnapshot(this.cursor);
       this.status.company = this.company;
@@ -308,6 +328,37 @@ export class RealtimeSync {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.status.running = false;
+  }
+
+  /**
+   * A watched voucher scan in ONE Tally read (owner, 5-Dec-2026): the detail read above the cursor, sized beforehand by the counter's rise
+   * (`bound`, at most `maxChanged`). The new cursor is the highest AlterID among the vouchers read; with none (a delete, or a move that was
+   * only a master) the cursor stays. Same write, same "lines did not land" rule and same retry as the two-read scan. Throws on a failed read
+   * or write, so the caller's catch keeps the cursor and retries.
+   */
+  private async scanOnce(byTrigger: boolean, bound: number, counterNow: number): Promise<void> {
+    const company = this.company as string;
+    const cursor = this.cursor as AlterIdSnapshot;
+    this.status.voucherChecks++;
+    this.status.scanReads.one++;
+    this.lastVoucherScanAt = this.now();
+    this.status.voucherChecksBy[byTrigger ? "trigger" : "safety"]++;
+    const converted = await this.orchestrator.syncChangedVouchers(company, cursor.transactionId);
+    const read = converted.tallymessage;
+    if (read.length > 0) {
+      const ids = read.map((m: any) => Number(m?.alterid ?? 0)).filter((x: number) => Number.isFinite(x) && x > 0);
+      console.log(`[realtime] ${read.length} voucher(s) changed (one read, counter rose by ${bound})`);
+      let writeErrors: string[] = [];
+      if (this.supabase) writeErrors = (await this.supabase.syncVouchers(read, company))?.errors ?? [];
+      this.status.vouchersApplied += read.length;
+      this.status.lastChangeAt = new Date().toISOString();
+      if (writeErrors.length > 0) throw new Error(`voucher write incomplete: ${writeErrors.join("; ").slice(0, 200)}`);
+      /* A voucher with no readable AlterID cannot move the cursor; the counter mark is then left too, so the next scan reads the change list. */
+      if (ids.length !== read.length) { this.counterAtCursor = null; if (ids.length) this.cursor = { ...cursor, transactionId: Math.max(cursor.transactionId, ...ids) }; this.detector.updateSnapshot(this.cursor as AlterIdSnapshot); return; }
+      this.cursor = { ...cursor, transactionId: Math.max(cursor.transactionId, ...ids) };
+      this.detector.updateSnapshot(this.cursor);
+    }
+    this.counterAtCursor = counterNow;
   }
 
   /** One look at Tally. Background work: each of its requests waits while a push holds Tally (tallyBusy.ts), and a push waits for the one on the wire. */
@@ -372,7 +423,18 @@ export class RealtimeSync {
 
       const voucherDue = this.watched ? asked.vouchers || safetyVouchers : this.ticks >= this.nextVoucherTick;
       if (voucherDue) {
+        /* Read the counter BEFORE the scan: a voucher saved during the scan then counts again next time (re-read, harmless upsert), never lost. */
+        const counterNow = this.watched && this.counterSource ? this.counterSource() : null;
+        const bound = this.watched ? this.changeBound(counterNow) : null;
+        if (bound !== null && bound > 0 && bound <= this.opts.maxChanged) {   // 0: a nudge before the counter moved (a push, a person's Sync): read the list, never skip
+          await this.scanOnce(asked.vouchers, bound, counterNow as number);
+          triggeredScanDone = asked.vouchers;
+          this.status.lastError = null;
+          this.failedScans = 0;
+          return;
+        }
         const changed = await this.detector.whatChanged(this.tallyUrl, this.company, this.cursor);
+        this.status.scanReads.two++;
         const n = changed.vouchers.count;
         this.status.voucherChecks++;
         if (this.watched) {
@@ -411,6 +473,8 @@ export class RealtimeSync {
           }
           this.detector.updateSnapshot(this.cursor);
         }
+        /* The cursor now covers everything the counter showed when this scan began (above the ceiling it was moved on and left to the scheduled sync). */
+        this.counterAtCursor = counterNow;
       }
       this.status.lastError = null;
       this.failedScans = 0;

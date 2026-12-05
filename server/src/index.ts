@@ -765,6 +765,7 @@ function startChangeWatcher(): void {
     onHealth: (ok) => { watcherHealthy = ok; applyWatcherHealth(); },
   });
   watcher.start();
+  realtime.setCounterSource(() => watcher?.status.counters?.vouchers ?? null);   // one Tally read per change (owner, 5-Dec-2026)
   setBeatCounterSource(() => watcher?.status.counters?.vouchers ?? null);   // P2.8: the office PC's beat carries the last counter this watcher read
 }
 /**
@@ -789,6 +790,7 @@ function startPushMirror(): void {
 function stopChangeWatcher(): void {
   watcher?.stop();
   watcher = null;
+  realtime.setCounterSource(null);
   setBeatCounterSource(null);
   watcherHealthy = false;
   applyWatcherHealth();
