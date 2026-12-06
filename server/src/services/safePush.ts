@@ -390,8 +390,18 @@ export function safePush(
   /** Set only by the one recovery below, so it can never recurse twice. */
   retriedWithoutNumber = false,
 ): Promise<SafePushResult> {
+  const mark = { importStarted: false };
   return withTallyHold(tallyUrl, `push ${payload.voucherType} ${payload.voucherNumber ?? ""}`,
-    () => safePushHeld(tallyUrl, company, payload, opts, retriedWithoutNumber));
+    () => safePushHeld(tallyUrl, company, payload, opts, retriedWithoutNumber, mark))
+    /* Deep audit 6-Dec F2: anything that throws before the import request is built into a send (the gate refusing, a masters or bills read
+       failing) left NOTHING in Tally. Said so in its own error, the queue settles it as "not sent" instead of "reply lost" and never reads back. */
+    .catch((e: unknown) => { if (!mark.importStarted && !(e instanceof NothingSentError)) throw new NothingSentError((e as Error)?.message ?? String(e), e); throw e; });
+}
+
+/** A push that stopped before its import request left the process: nothing reached Tally, so the caller must not treat it as a lost reply. */
+export class NothingSentError extends Error {
+  readonly cause: unknown;
+  constructor(message: string, cause: unknown) { super(message); this.name = "NothingSentError"; this.cause = cause; }
 }
 
 async function safePushHeld(
@@ -400,6 +410,7 @@ async function safePushHeld(
   payload: VoucherPayload,
   opts: { verify?: boolean } = {},
   retriedWithoutNumber = false,
+  mark: { importStarted: boolean } = { importStarted: false },
 ): Promise<SafePushResult> {
   const verify = opts.verify !== false;
 
@@ -479,7 +490,7 @@ async function safePushHeld(
   // a previous request left Tally behind a dialog. Two concurrent requests on a
   // single-threaded port is how a hang starts.
   const responseXml: string = await withTally(tallyUrl, `push ${payload.voucherType} ${payload.voucherNumber ?? ""}`,
-    () => tallyPost(tallyUrl, xml, 60_000, true) as Promise<string>);
+    () => { mark.importStarted = true; return tallyPost(tallyUrl, xml, 60_000, true) as Promise<string>; });
   const result = parseImportResponse(responseXml);
   const count = (tag: string) => parseInt(new RegExp(`<${tag}>\\s*(\\d+)\\s*</${tag}>`).exec(responseXml)?.[1] ?? "0", 10);
   const exceptions = count("EXCEPTIONS");

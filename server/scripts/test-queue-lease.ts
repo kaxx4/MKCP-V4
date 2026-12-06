@@ -11,7 +11,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ErpJobAgent, Journal, bookedNumberOf, looksLikeTallyMessage, sameVoucherType, stampXml, alterIdAfterPush, tallySeams, STAMP_TIMEOUT_MS, type JournalEntry } from "../src/services/erpJobAgent.js";
-import type { SafePushResult } from "../src/services/safePush.js";
+import { NothingSentError, type SafePushResult } from "../src/services/safePush.js";
+import { TallyUnavailableError } from "../src/services/tallyGate.js";
 import type { VoucherPayload } from "../src/types.js";
 import { memErpQueue } from "./rigs/lib/memErpQueue.js";
 import { SimTally, rigPayload, sandboxForRig, indiaToday } from "./rigs/lib/simTally.js";
@@ -200,6 +201,48 @@ function agentFor(m: ReturnType<typeof memErpQueue>, sim: SimTally, j = journal(
     m.add(pl(16)); tallyOk = true;
     const resumed = await a.runOnce(1);
     ok("D5 resumes once Tally answers normally", resumed.held && !a.status.tallyMayShowMessage);
+  }
+
+  // Deep audit 6-Dec F1: built the way primaryRunner builds it (tallySeams, no hand-made probe), the pause clears once Tally answers
+  {
+    const m = memErpQueue(); const sim = new SimTally();
+    m.add(pl(31)); m.add(pl(32));
+    let tallyOk = false;
+    const listing = `<ENVELOPE><BODY><DATA><COLLECTION><COMPANY NAME="${COMPANY}"><GUID>zz-test-guid</GUID></COMPANY></COLLECTION></DATA></BODY></ENVELOPE>`;
+    const post = async () => { if (!tallyOk) throw new Error("Tally request timed out after 10000 ms"); return listing; };
+    const seams = tallySeams("http://zz-test.invalid:9000", post);
+    ok("F1 the Tally seams carry a probe", typeof seams.probe === "function");
+    const hang = async (c: string, p: VoucherPayload) => { if (tallyOk) return sim.push("sim", c, p); throw new Error("Tally request timed out after 180000 ms"); };
+    const a = agentFor(m, sim, journal(), { probe: seams.probe, push: hang, find: async () => [] });
+    await a.runOnce(1); await a.runOnce(1);
+    const paused = await a.runOnce(1);
+    ok("F1 two timeouts: paused", !paused.held && a.status.tallyMayShowMessage);
+    const still = await a.runOnce(1);
+    ok("F1 stays paused while the company list cannot be read", !still.held && a.status.tallyMayShowMessage);
+    const id = m.add(pl(33)); tallyOk = true;
+    await a.runOnce(1);
+    ok("F1 resumes once the company list answers, and the new job goes through", !a.status.tallyMayShowMessage && m.rows.get(id)!.state === "succeeded", m.rows.get(id)!.state);
+  }
+
+  // Deep audit 6-Dec F2: a push that stopped before anything was sent is "failed, send again", never "reply lost"
+  {
+    const m = memErpQueue(); const sim = new SimTally();
+    const id = m.add(pl(34));
+    let reads = 0;
+    const a = agentFor(m, sim, journal(), {
+      push: async () => { throw new NothingSentError("a previous request failed", new TallyUnavailableError("a previous request failed")); },
+      find: async () => { reads++; return []; },
+    });
+    const r = await a.runOnce(1);
+    const row = m.rows.get(id)!;
+    ok("F2 a gate refusal ends failed, not uncertain", row.state === "failed" && r.results[0]?.outcome === "failed", `${row.state}`);
+    ok("F2 no read-back after a refusal that sent nothing", reads === 0, `${reads}`);
+    ok("F2 the reason says nothing was sent", /Nothing was sent to Tally/.test(String(r.results[0]?.detail)));
+    ok("F2 a gate refusal does not count towards the pause", !a.status.tallyMayShowMessage);
+    const a2 = agentFor(m, sim, journal(), { push: async () => { throw new NothingSentError("a previous request failed", new TallyUnavailableError("a previous request failed")); } });
+    m.add(pl(35)); m.add(pl(36));
+    await a2.runOnce(1); await a2.runOnce(1); await a2.runOnce(1);
+    ok("F2 three gate refusals in a row never pause the queue", !a2.status.tallyMayShowMessage);
   }
 
   // D21: a person's resend keeps the REMOTEID; the agent reads Tally first

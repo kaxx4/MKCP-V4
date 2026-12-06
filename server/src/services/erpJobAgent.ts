@@ -30,8 +30,8 @@
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import { withTallyHold } from "./tallyGate.js";
-import { safePush, vouchersOnDateXml, diffStored, numberTakenError, partyMatchesStored, sameVoucherType, type SafePushResult } from "./safePush.js";
+import { withTallyHold, TallyUnavailableError } from "./tallyGate.js";
+import { safePush, NothingSentError, vouchersOnDateXml, diffStored, numberTakenError, partyMatchesStored, sameVoucherType, type SafePushResult } from "./safePush.js";
 import { readTag, escapeXml, tdlString, tallyDateInt } from "./xml.js";
 import { testJobRefusal, outcomeOf, type TestOutcome } from "./erpTestQueueAgent.js";
 import type { VoucherPayload } from "../types.js";
@@ -44,6 +44,7 @@ import { documentNumberHeld, numberHeldWords, numberedByUs } from "./documentIde
 import { setRecordedFiledThrough } from "./pushGuard.js";
 import { resolveTarget, targetOf, loadedProblem, type CompanyYear } from "./companyYears.js";
 import { HEALTH_XML } from "../tally.js";
+import { companyGuidsFromListing } from "./tallyRole.js";
 import { primaryModeOn, primaryPinFailure, PinRefused, type PinFailure } from "./primaryMode.js";
 
 export interface ErpJob {
@@ -408,6 +409,21 @@ export class ErpJobAgent {
     this.journalOrStop({ kind: "reply", jobId: job.id, outcome: "failed", stage: "pin", masterId: null, bookedNumber: null, errors: [reason], differences: [], at: new Date().toISOString() });
     await this.finishWithRetry(job, "failed", { error: reason, result: { stage: "guard", pin: e.definite ? "mismatch" : "unreadable", sent_to_tally: !!e.unitMade, ...(e.unitMade ? { unit_made: true, unit: e.unitMade } : {}) } });
     if (!e.definite) this.holdClaims(`a job failed after the pin could not be confirmed: ${e.message}`);
+    return { id: job.id, key, outcome: "failed", detail: reason };
+  }
+
+  /**
+   * Deep audit 6-Dec F2: the push stopped before its import request left the process (the gate refused because an earlier request failed, or a
+   * masters or bills read failed). Nothing reached Tally, so this is not a lost reply: no read-back, never `uncertain`, and a refusal by the
+   * gate does not count towards "Tally may be showing a message" (it is the echo of a failure already counted). The database does not allow
+   * `sent` back to `queued`, so the job ends `failed` with the plain reason and "send it again", the same as a late pin refusal.
+   */
+  private async nothingSentAfterSent(job: ErpJob, key: string, e: NothingSentError): Promise<RunReport["results"][number]> {
+    const reason = `Nothing was sent to Tally: ${e.message.slice(0, 200)}. Send it again when Tally answers.`;
+    this.journalOrStop({ kind: "reply", jobId: job.id, outcome: "failed", stage: "gate", masterId: null, bookedNumber: null, errors: [reason], differences: [], at: new Date().toISOString() });
+    if (!(e.cause instanceof TallyUnavailableError)) this.noteTallyError(e.message);
+    await this.finishWithRetry(job, "failed", { error: reason, result: { stage: "guard", nothing_sent: true, sent_to_tally: false } });
+    this.holdClaims(`a job stopped before anything was sent: ${e.message.slice(0, 120)}`);
     return { id: job.id, key, outcome: "failed", detail: reason };
   }
 
@@ -828,6 +844,7 @@ export class ErpJobAgent {
         this.timeouts = 0;
       } catch (e) {
         if (e instanceof PinRefused) return await this.pinRefusedAfterSent(job, key, e);
+        if (e instanceof NothingSentError) return await this.nothingSentAfterSent(job, key, e);
         const msg = (e as Error).message;
         this.journalOrStop({ kind: "reply-lost", jobId: job.id, error: msg, at: new Date().toISOString() });
         this.noteTallyError(msg);
@@ -877,6 +894,9 @@ export function withCounterOverride(p: VoucherPayload): VoucherPayload {
 }
 
 /** The default Tally seams for a real run. */
+/** The read-back find after a lost reply: long enough for a busy day book, short enough not to stall the queue behind a dialog. */
+export const FIND_TIMEOUT_MS = 60_000;
+
 export function tallySeams(tallyUrl: string, post: (url: string, xml: string, timeoutMs?: number) => Promise<string>) {
   return {
     /* 1-4: an ERP job's number came from the counter and is tombstoned, and its
@@ -891,7 +911,11 @@ export function tallySeams(tallyUrl: string, post: (url: string, xml: string, ti
     push: (company: string, p: VoucherPayload) => safePush(tallyUrl, company, withCounterOverride(p)),
     /* Every Tally read of the queue agent is a held stretch of its own (dummy run, 1-Dec-2026): a watcher read or a mirror poll can never be on the
        wire beside it. `push` is held by safePush itself. */
-    find: (company: string, p: VoucherPayload) => withTallyHold(tallyUrl, "queue find", () => findInTally((xml) => post(tallyUrl, xml), company, p)),
+    /* Deep audit 6-Dec F2: one minute, not tallyPost's five. While Tally sits behind a dialog each read used to block the loop five minutes. */
+    find: (company: string, p: VoucherPayload) => withTallyHold(tallyUrl, "queue find", () => findInTally((xml) => post(tallyUrl, xml, FIND_TIMEOUT_MS), company, p)),
+    /* Deep audit 6-Dec F1: the only way "Tally may be showing a message" clears. One company-list read inside the hold, short timeout; true on a
+       well-formed list. The pinned company itself is checked by `pin` before every send, so a list that answers is enough to resume. */
+    probe: async () => { try { return companyGuidsFromListing(await withTallyHold(tallyUrl, "queue probe", () => post(tallyUrl, HEALTH_XML, 10_000))).size > 0; } catch { return false; } },
     stamp: (company: string, p: VoucherPayload, masterId: string) => withTallyHold(tallyUrl, "queue stamp", () => alterIdAfterPush((xml, t) => post(tallyUrl, xml, t), company, p, masterId)),
     /* Party-keyed types read the party and date too; counter types the numbers only. */
     taken: (company: string, voucherType: string): Promise<Array<string | TakenVoucher>> => withTallyHold<Array<string | TakenVoucher>>(tallyUrl, "queue numbers", () => isPartyKeyedType(voucherType) || !seriesDefaultFor(voucherType)
