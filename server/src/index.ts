@@ -992,7 +992,10 @@ app.get("/api/whoami", (_req, res) =>
   }),
 );
 
-app.get("/api/push-agent/status", (_req, res) => res.json({ ...getPushAgentStatus(), tallyBusy: isTallyBusy() }));
+/* Deep audit 6-Dec F3: the auto-install probe (electron.js) reads tallyBusy. In primary mode an ERP push holds Tally with withTallyHold
+   (isPushHeld) and the old pushAgent claims nothing, so the old answer said "quiet" in the middle of a push and the agent could quit between
+   the import and its read-back. A held push or a queue round now counts as busy. */
+app.get("/api/push-agent/status", (_req, res) => res.json({ ...getPushAgentStatus(), tallyBusy: isTallyBusy() || isPushHeld() || !!primary?.isBusy() }));
 /* A-2 (19-Nov-2026): "was an install asked for from the website?" The Electron side asks every few minutes; the answer is the time of
    the latest request (erp_control 'agent_install_now', migration 0342) or null. A sandbox, an offline machine or an old database
    answers null, and null only ever means "install at night as usual". */
