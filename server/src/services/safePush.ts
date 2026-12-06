@@ -36,8 +36,13 @@ import { afterReadBack } from "./pushMirror.js";
  * query error — so the guard can tell "checked, none found" from "could not
  * check" and warn rather than silently pass (G7).
  */
+/** An ilike pattern that matches exactly this text (its % _ and \ escaped). */
+export function ilikeExact(text: string): string {
+  return text.replace(/[\\%_]/g, (c) => "\\" + c);
+}
+
 async function existingNumbersForOverride(
-  company: string, voucherType: string, date: string,
+  company: string, voucherType: string, date: string, voucherNumber: string,
 ): Promise<Set<string> | null> {
   const client = supabaseClient();
   if (!client) return null;
@@ -53,7 +58,13 @@ async function existingNumbersForOverride(
       .eq("company", company)
       .ilike("voucher_type", voucherType)
       .gte("date", fyStart)
-      .lt("date", fyEnd);
+      .lt("date", fyEnd)
+      // Ask only about the one number being typed. A plain read of every number
+      // stopped at 1,000 rows (the server's page size) while Sales and Payment
+      // were already past that, so a duplicate could pass (deep audit 2 S4,
+      // owner yes 6-Dec-2026). ilike = same number in any case; wildcards escaped.
+      .ilike("voucher_number", ilikeExact(voucherNumber.trim()))
+      .limit(1);
     if (error) throw error;
     return new Set(
       (data ?? [])
@@ -436,7 +447,7 @@ async function safePushHeld(
   }
   // See existingNumbersForOverride's header: only for an explicit override.
   if ((payload.action ?? "Create") === "Create" && payload.numberOverride && payload.voucherNumber?.trim()) {
-    const existing = await existingNumbersForOverride(company, payload.voucherType, payload.date);
+    const existing = await existingNumbersForOverride(company, payload.voucherType, payload.date, payload.voucherNumber);
     if (existing) ctx.existingVoucherNumbers = existing;
   }
   let guard = guardVoucher(payload, masters, ctx);
