@@ -110,7 +110,7 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
     }
   };
 
-  const fire = async (): Promise<boolean> => {
+  const fire = async (): Promise<NightOutcome> => {
     const company = await resolveCompany();
     const { from, to } = currentFyRange();
 
@@ -138,7 +138,7 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
           const msg = result.error || "Tally returned zero rows — check Tally is open";
           console.error(`🌙 [NIGHTLY] ✗ No data: ${msg}`);
           await logNightlyFailure(company, msg);
-          return false;
+          return "failed";
         } else {
           const s = result?.stats;
           console.log(
@@ -148,21 +148,21 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
               : "🌙 [NIGHTLY] ✓ Completed"
           );
           try { hooks.afterRun?.(); } catch (e: any) { console.warn(`🌙 [NIGHTLY] after-run hook failed: ${e?.message ?? e}`); }   // P2.2: the deletion check follows the full sync
-          return true;
+          return "done";
         }
       } else if (resp.status === 409) {
-        // Another sync already had the lock — not a failure of the nightly job
-        // itself, so no failure row and no retry-tomorrow: today's data still
-        // gets refreshed by whichever sync is holding the lock.
-        console.log("🌙 [NIGHTLY] ⏭ Skipped — a sync was already running; data refreshes from that run");
-        return true;
+        // Another sync already had the lock. Not a failure (no failure row), but not a finished night either (deep audit 6-Dec F6): the
+        // full re-read of every day only happens here (owner, 25-Nov), and a day sync holding the lock does not re-read old days. Treated
+        // like "busy": tried again on a later tick.
+        console.log("🌙 [NIGHTLY] ⏭ A sync was already running; the full re-read will try again shortly");
+        return "busy";
       } else {
         throw new Error(`HTTP ${resp.status}`);
       }
     } catch (err: any) {
       console.error(`🌙 [NIGHTLY] ✗ Failed: ${err.message}`);
       await logNightlyFailure(company, err.message);
-      return false;
+      return "failed";
     }
   };
 
@@ -171,9 +171,15 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
   let lastRunDate = dateKey(new Date());
 
   let deferLogged = false;
+  /* Deep audit 6-Dec F5: a failed night used to retry every minute until 05:00 (up to ~270 full-year pulls and failure rows). Now: wait 10
+     then 20 minutes between tries, and after NIGHT_MAX_FAILURES failures the night is given up with one clear line. */
+  let night = "", failures = 0, notBefore = 0, inFlight = false;
   const tick = () => {
     const now = new Date();
     if (!shouldRunNow(now, lastRunDate, hour)) return;
+    const key = dateKey(now);
+    if (key !== night) { night = key; failures = 0; notBefore = 0; }
+    if (inFlight || now.getTime() < notBefore) return;
     // Tally's XML port is single-threaded. If another sync (e.g. the renderer's
     // 30-min "Today" sync, or a web refresh) is already running, don't pile on —
     // skip this tick without marking the day done, so we retry in 60s and fire as
@@ -189,9 +195,21 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
     // Only mark today done on success. On failure, leave lastRunDate unset so
     // the next 60s tick retries — same deferral behavior as the isTallyBusy()
     // check above, just triggered by a failed attempt instead of a busy port.
-    void fire().then((ok) => {
-      if (ok) lastRunDate = dateKey(now);
-    });
+    inFlight = true;
+    void fire().then((out) => {
+      inFlight = false;
+      if (out === "done") { lastRunDate = key; return; }
+      if (out === "busy") return;
+      failures++;
+      const wait = nightRetryWaitMs(failures);
+      if (wait === null) {
+        lastRunDate = key;
+        console.error(`🌙 [NIGHTLY] The full re-read failed ${failures} times tonight; it will try again tomorrow night. The sync log has each error.`);
+      } else {
+        notBefore = Date.now() + wait;
+        console.log(`🌙 [NIGHTLY] Will try again in ${Math.round(wait / 60_000)} minutes (try ${failures + 1} of ${NIGHT_MAX_FAILURES}).`);
+      }
+    }, () => { inFlight = false; });
   };
 
   setInterval(tick, 60_000);
@@ -203,4 +221,16 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
     console.log("🌙 [NIGHTLY] NIGHTLY_SYNC_RUN_NOW=true — firing one full-FY sync shortly…");
     setTimeout(() => void fire(), 10_000);
   }
+}
+
+/** What one nightly try came to: finished, held off by another sync (try again soon, not a failure), or failed. */
+export type NightOutcome = "done" | "busy" | "failed";
+
+/** Tries one night may fail before it is given up until the next night (deep audit 6-Dec F5). */
+export const NIGHT_MAX_FAILURES = 3;
+
+/** How long to wait after the n-th failure of the night (10, then 20 minutes), or null when the night is given up. */
+export function nightRetryWaitMs(failures: number): number | null {
+  if (failures >= NIGHT_MAX_FAILURES) return null;
+  return 10 * 60_000 * 2 ** Math.max(0, failures - 1);
 }
