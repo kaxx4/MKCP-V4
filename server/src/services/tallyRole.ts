@@ -120,7 +120,7 @@ export function announceRole(): void {
 export function companyRefusal(xml: string): string | null {
   const practice = (process.env.MKCP_PRACTICE_COMPANY ?? "").trim();
   if (!isSandbox() && practice === "") return null;
-  if ((xml.match(/<SVCURRENTCOMPANY[s>]/gi) ?? []).length > 1) return "refused: request names more than one company. Nothing was sent to Tally.";
+  if ((xml.match(/<SVCURRENTCOMPANY[\s>]/gi) ?? []).length > 1) return "refused: request names more than one company. Nothing was sent to Tally.";
   const m = /<SVCURRENTCOMPANY>([\s\S]*?)<\/SVCURRENTCOMPANY>/i.exec(xml);
   if (!m) {
     if (/<ID>\s*List of Companies\s*<\/ID>/i.test(xml)) return null;

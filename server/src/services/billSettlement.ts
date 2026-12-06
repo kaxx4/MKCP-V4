@@ -59,6 +59,11 @@ export async function loadOpenBills(tallyUrl: string, company: string): Promise<
 </COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>`;
 
   const resp: string = await tallyPost(tallyUrl, xml, 180_000, true);
+  /* Deep audit 6-Dec F16: an error reply used to parse as "no open bills", so an Agst Ref was refused as "not an open bill" when Tally had
+     simply not answered. An error is now an error (safePush falls back to its read-back; the other callers report it). */
+  const lineError = /<LINEERROR>([\s\S]*?)<\/LINEERROR>/i.exec(resp)?.[1];
+  if (lineError !== undefined) throw new Error(`Open bills could not be read from Tally: ${lineError.trim() || "an error with no text"}. Try again.`);
+  if (/<STATUS>\s*0\s*<\/STATUS>/i.test(resp)) throw new Error("Open bills could not be read from Tally (it answered STATUS 0). Try again.");
   const bills: OpenBill[] = [];
   for (const m of resp.matchAll(/<BILL\b[^>]*>[\s\S]*?<\/BILL>/g)) {
     const b = m[0];
