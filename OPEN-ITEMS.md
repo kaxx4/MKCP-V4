@@ -22,6 +22,15 @@ Read this first when you resume, here or in a cloud session. The owner's plannin
 3. **`ENGINE_FORMULAS_FOR_WEB.md`** is stale on the discount (the web's rule is whole packages only, 19-Oct); the web's `engine/discounts.ts` is the one home.
 4. **"Check again" readback (audit M1, lane/readback):** the agent half is built (`services/erpReadback.ts`) but answers nothing until the owner applies `erp_agent_readback_open` and `erp_agent_readback_answer` in the database, and it ships only with the next release. Until then the office agent logs one line and asks again every 15 minutes.
 
+## Audit, 22-Dec-2026
+
+Read-only audit of 22-Dec-2026. The owner asked for these to be logged, not fixed yet ("log it to their codebases"). "Checked" means read in the code or seen live; "to confirm" means a reviewer read it and nobody has re-checked. Delete an item in the same commit as its fix.
+
+1. **A sync says it worked when the upload failed** (checked). `server/src/services/syncOrchestrator.ts:619` returns `success: hasData`, which counts rows read from Tally, not rows saved. Errors sit in `errors`, but `nightlySync.ts` only looks at `success === false`, so a failed upload is logged as completed and not retried. Fix: `success` must also need both uploads to have worked; add a test with a failing upload.
+2. **The per-day voucher check reads at most 1,000 rows** (to confirm). `server/src/services/supabaseSync.ts:1304-1311` asks for 5,000, but the project returns 1,000. Fix: read in pages.
+3. **"Today" is the UTC date in three places** (checked). `bulkEntry.ts:55`, `reportRunner.ts:194`, `statusRoutine.ts:78`. Before 5:30 am India time it is yesterday. Fix: use the India date helper.
+4. **The guard tests run only by hand** (to confirm). `test-no-real-gstin`, `test-no-real-names`, `test-script-write-guard`, `test-xml-hardening` are in no CI job. Fix: one small workflow.
+
 ## Rules that still hold
 
 Read `CLAUDE.md` before any change. Never write to the live Tally from a laptop; never restart Tally; no secrets, real names or GSTINs in commits or releases; the machine key never goes in a release or a chat.
