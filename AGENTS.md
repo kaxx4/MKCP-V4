@@ -235,16 +235,16 @@ actually in the books (`scripts/sweep-test-vouchers.ts`), never by a success lis
 
 ## Migrations: TWO ledgers, one database
 
-`mkcycles-dashboard/migrations/` (this repo, 41 files, highest `044`) and
+`mkcycles-dashboard/migrations/` (this repo, frozen at `050`) and
 `MKCP MOB2/web-dashboard/supabase/migrations/` both target the **same** Supabase
 project with independent, colliding numbering. Neither is a complete history, and
 live carries objects with no migration file at all.
 
 **`CREATE TABLE IF NOT EXISTS` is a no-op, not an upgrade.** When two migrations
 declare the same table the first to run wins and the second does nothing —
-silently, forever. That is how `push_queue` sat dead for months. This repo's
-folder owns the schema from now on; numbering continues from the highest
-existing; confirm the live object, never the file.
+silently, forever. That is how `push_queue` sat dead for months. New
+migrations go only to the web repo's folder, from `0105` on (see `CLAUDE.md`);
+confirm the live object, never the file.
 
 ## Build and OTA release
 
