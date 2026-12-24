@@ -9,6 +9,7 @@
  * So: nothing on the push path may hardcode a master name. It resolves through
  * here, or it does not get sent.
  */
+import { indiaDateOf } from "./voucherSeries.js";
 import { tallyPost } from "../tally.js";
 import { escapeXml as escXml, readTag, decodeXmlEntities, parseTallyAmount } from "./xml.js";
 import { assertKnownType } from "./tallyRequest.js";
@@ -630,11 +631,11 @@ export function revisionOn(revisions: GstRevision[], asOf?: string): GstRevision
 }
 
 /** Flatten revisions into the fields a caller reads directly, as at today. */
-function gstRates(block: string): {
+export function gstRates(block: string): {
   gstRate: number; cgstRate: number; sgstRate: number; igstRate: number; gstRevisions: GstRevision[];
 } {
   const revisions = gstRevisions(block);
-  const now = revisionOn(revisions, new Date().toISOString().slice(0, 10));
+  const now = revisionOn(revisions, indiaDateOf());
   return {
     gstRate: now?.rate ?? 0,
     cgstRate: now?.cgst ?? 0,

@@ -30,7 +30,6 @@ Read this first when you resume, here or in a cloud session. The owner's plannin
 
 Read-only audit of 22-Dec-2026. The owner asked for these to be logged, not fixed yet ("log it to their codebases"). "Checked" means read in the code or seen live; "to confirm" means a reviewer read it and nobody has re-checked. Delete an item in the same commit as its fix.
 
-3. **"Today" is the UTC date in three places** (checked). `bulkEntry.ts:55`, `reportRunner.ts:194`, `statusRoutine.ts:78`. Before 5:30 am India time it is yesterday. Fix: use the India date helper.
 4. **The guard tests run only by hand** (to confirm). `test-no-real-gstin`, `test-no-real-names`, `test-script-write-guard`, `test-xml-hardening` are in no CI job. Fix: one small workflow.
 
 ## Rules that still hold

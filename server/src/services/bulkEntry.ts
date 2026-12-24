@@ -9,6 +9,7 @@
  * vouchers. Each is guarded, pushed and verified independently — a bad row is
  * rejected on its own rather than taking the batch with it.
  */
+import { indiaDateOf } from "./voucherSeries.js";
 import { loadMasters, resolveLedger } from "./tallyMasters.js";
 import { remoteIdFor } from "./remoteId.js";
 import { loadOpenBills, billsForParty, allocateFIFO, receivableBills, payableBills, type OpenBill } from "./billSettlement.js";
@@ -52,7 +53,7 @@ export interface BulkResult {
 }
 
 const r2 = (x: number) => Math.round(x * 100) / 100;
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => indiaDateOf();
 
 /**
  * Build one voucher for one row. Exported so a UI can preview exactly what will

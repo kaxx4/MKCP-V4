@@ -693,7 +693,7 @@ ipcMain.handle('discount-rules:save', (_e, payload) => {
 ipcMain.handle('discount-rules:export', async (_e, payload) => {
   const { filePath, canceled } = await dialog.showSaveDialog(mainWindow, {
     title: 'Export Discount Rules',
-    defaultPath: `discount-rules-${new Date().toISOString().slice(0, 10)}.json`,
+    defaultPath: `discount-rules-${new Date().toLocaleDateString('en-CA')}.json`,   // this computer's date, not UTC's
     filters: [{ name: 'JSON', extensions: ['json'] }],
   });
   if (canceled || !filePath) return { ok: false, reason: 'canceled' };

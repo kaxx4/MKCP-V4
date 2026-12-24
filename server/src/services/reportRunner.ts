@@ -24,6 +24,7 @@
  * Tally is, and a bar that moves on a timer is a lie about work that has not
  * happened.
  */
+import { indiaDateOf } from "./voucherSeries.js";
 import { readAlterId } from "./statusRoutine.js";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { supabaseClient, offlineReason } from "./supabaseClient.js";
@@ -188,10 +189,10 @@ export function reportResumeLog(path = join(process.cwd(), "server", "data", "re
 
 /** Financial year to date, which is what every one of these reports means by
  *  "now" unless the caller says otherwise. */
-function defaultPeriod(): { from: string; to: string } {
-  const now = new Date();
-  const y = now.getMonth() + 1 >= 4 ? now.getFullYear() : now.getFullYear() - 1;
-  return { from: `${y}-04-01`, to: now.toISOString().slice(0, 10) };
+export function defaultPeriod(): { from: string; to: string } {
+  const today = indiaDateOf();   // India's day, for the year too: in UTC, 1 April before 5:30 am is still March
+  const y = Number(today.slice(5, 7)) >= 4 ? Number(today.slice(0, 4)) : Number(today.slice(0, 4)) - 1;
+  return { from: `${y}-04-01`, to: today };
 }
 
 /**

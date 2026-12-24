@@ -10,6 +10,7 @@
  *
  * Every number here is derived live. Nothing is stored and read back as truth.
  */
+import { indiaDateOf } from "./voucherSeries.js";
 import "dotenv/config";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { tallyPost, HEALTH_XML } from "../tally.js";
@@ -75,7 +76,7 @@ export function alterIdFromXml(resp: string, company: string): number | null {
   return countersFromXml(resp, company).vouchers;
 }
 
-const iso = (d: Date) => d.toISOString().slice(0, 10);
+export const iso = (d: Date) => indiaDateOf(d);
 
 /** The status check reads Tally in the background: its requests wait while a push holds Tally (tallyBusy.ts). */
 export function runStatusCheck(
