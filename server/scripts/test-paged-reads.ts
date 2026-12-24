@@ -10,6 +10,8 @@
  *   3  a price list of more than 1,000 rows is compared whole: only what differs is written, and nothing is logged as new
  *   4  the pending Cash sales and the push queue's look-up in the mirror see past 1,000 rows
  */
+export {};
+
 for (const k of Object.keys(process.env)) if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_/.test(k)) delete process.env[k];
 process.env.MKCP_OFFLINE = "true";
 process.env.MKCP_TALLY_ROLE = "sandbox";

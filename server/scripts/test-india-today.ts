@@ -5,6 +5,8 @@
  *
  * The clock is fixed at 02:00 India time, on 1 April (so the financial year turns too) and on an ordinary day, with the machine on India time.
  */
+export {};
+
 process.env.TZ = "Asia/Kolkata";
 for (const k of Object.keys(process.env)) if (/^(VITE_)?SUPABASE_/.test(k) || /^MKCP_/.test(k)) delete process.env[k];
 process.env.MKCP_OFFLINE = "true";
