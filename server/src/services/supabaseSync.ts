@@ -792,7 +792,7 @@ export class SupabaseSync {
       }));
       return new Map(rows.map((row) => [keyOf(row), row] as const));
     } catch (e: any) {
-      console.warn(`[Supabase] pre-image for ${table} failed (${e?.message || e}) — changed unknown`);
+      console.warn(`[Supabase] pre-image for ${table} failed (${e?.message || e}), changed unknown`);
       return null;
     }
   }
@@ -1149,7 +1149,7 @@ export class SupabaseSync {
       }));
       return rows.map((r) => ({ guid: r.guid, date: r.date, alterId: r.alter_id }));
     } catch (e: any) {
-      console.warn(`[Supabase] selective sync: mirror read failed (${e?.message || e}) — reading every day`);
+      console.warn(`[Supabase] selective sync: mirror read failed (${e?.message || e}), reading every day`);
       return null;
     }
   }

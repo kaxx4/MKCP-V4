@@ -297,7 +297,7 @@ export function startCashBuyerBackfill(tallyUrl: string, fallbackCompany: string
 
     let rows: any[];
     try { rows = await readBuyerlessCashSales(sb, company, `${fyStartYmd().slice(0, 4)}-04-01`); }
-    catch (e: any) { console.warn(`🧾 [CASH-BUYER] mirror read failed — will retry next tick: ${e?.message ?? e}`); return; }
+    catch (e: any) { console.warn(`🧾 [CASH-BUYER] mirror read failed, will retry next tick: ${e?.message ?? e}`); return; }
 
     const pending = groupPendingByDay(rows);
     const days = selectDays(pending, { done: state.done, fyStart: fyStartYmd(), today: todayYmd(), maxDays });

@@ -407,7 +407,7 @@ export class RealtimeSync {
         && await this.detector.mastersChangedSince(this.tallyUrl, this.company, unsaved === null ? this.cursor : { ...this.cursor, masterId: unsaved });
       const retryUnsaved = !skipMasters && !mastersMoved && unsaved !== null && this.ticks >= this.mastersRetryTick;
       if (mastersMoved || retryUnsaved) {
-        console.log(retryUnsaved ? "[realtime] trying the unsaved masters again" : "[realtime] masters changed — refreshing");
+        console.log(retryUnsaved ? "[realtime] trying the unsaved masters again" : "[realtime] masters changed, refreshing");
         // Read the new mark BEFORE the refresh: a ledger edited during a multi-second refresh then stays above the cursor and is seen next time.
         const fresh = await this.detector.fetchCurrentAlterIds(this.tallyUrl, this.company);
         const result = await this.orchestrator.syncMastersOnly(this.company);
