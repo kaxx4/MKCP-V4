@@ -22,6 +22,10 @@ Read this first when you resume, here or in a cloud session. The owner's plannin
 3. **`ENGINE_FORMULAS_FOR_WEB.md`** is stale on the discount (the web's rule is whole packages only, 19-Oct); the web's `engine/discounts.ts` is the one home.
 4. **"Check again" readback (audit M1, lane/readback):** the agent half is built (`services/erpReadback.ts`) but answers nothing until the owner applies `erp_agent_readback_open` and `erp_agent_readback_answer` in the database, and it ships only with the next release. Until then the office agent logs one line and asks again every 15 minutes.
 
+## Waiting on a dummy run (25-Dec-2026, branch lane/sync-speed)
+
+1. **One look at Tally fewer per ERP push.** safePush's read-back names AlterID, so the agent no longer sends the separate `MkStamp` read (about 7.5 to 8 s on the live books) unless the read-back gave none. Offline proof: `server/scripts/test-readback-alterid.ts`. Not yet seen on a real Tally: run one Contra through `rigs/erp-queue-dummy.ts` and check that `result.alter_id` is filled and the log shows no `MkStamp`.
+
 ## Audit, 22-Dec-2026
 
 Read-only audit of 22-Dec-2026. The owner asked for these to be logged, not fixed yet ("log it to their codebases"). "Checked" means read in the code or seen live; "to confirm" means a reviewer read it and nobody has re-checked. Delete an item in the same commit as its fix.

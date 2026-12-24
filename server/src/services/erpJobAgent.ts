@@ -186,10 +186,9 @@ export async function findInTally(post: (xml: string) => Promise<string>, compan
 /**
  * The read right after a push that gives the A6 baseline (task 1-5 review M3,
  * 6-Nov-2026): the voucher's AlterID as Tally holds it once our push landed.
- * safePush's read-back (MkVerify) returns MASTERID and GUID but not ALTERID
- * unless asked (probed on the dummy 6-Nov-2026: 11 of 11 vouchers with a
- * MASTERID, 0 with an ALTERID, G7), and that request is shared with today's
- * push agent, so the ERP asks in its own request. Filtered inside Tally by
+ * Since 25-Dec-2026 safePush's read-back (MkVerify) names AlterID itself and
+ * the push's answer carries it, so this second read is only the FALLBACK for a
+ * push whose read-back gave none (G7: a field comes only when it is named). Filtered inside Tally by
  * date and type (and number when there is one).
  */
 export function stampXml(company: string, isoDate: string, voucherType: string, voucherNumber?: string): string {
@@ -856,8 +855,9 @@ export class ErpJobAgent {
       this.journalOrStop({ kind: "reply", jobId: job.id, outcome, stage: res.stage, masterId: res.voucherId, bookedNumber,
         errors: res.errors, differences: res.differences, at: new Date().toISOString() });
       /* M3: the A6 baseline, read once the push is in. A failed read is noted and never fails the job. */
-      let alterId: number | null = null, stampError: string | null = null;
-      if (outcome === "succeeded" && res.voucherId && this.o.stamp) {
+      let alterId: number | null = outcome === "succeeded" ? res.alterId ?? null : null, stampError: string | null = null;
+      /* The read-back already gave it (25-Dec-2026): Tally is asked again only when it did not. */
+      if (alterId === null && outcome === "succeeded" && res.voucherId && this.o.stamp) {
         /* Review 1-5 item 3: a stamp read that times out counts towards
            "Tally may be showing a message", the same as a push that does. */
         try { alterId = await this.o.stamp(company, job.payload, res.voucherId); this.timeouts = 0; }

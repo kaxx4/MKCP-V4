@@ -85,6 +85,8 @@ export interface SafePushResult {
   warnings: string[];
   /** Fields Tally stored differently from what we sent. Empty means exact. */
   differences: string[];
+  /** The AlterID of the voucher just booked, from the same read-back (25-Dec-2026). Null when Tally did not return one for THIS voucher; absent when nothing was read back. */
+  alterId?: number | null;
   /** Kept for the audit trail — the exact bytes sent and Tally's verbatim reply. */
   requestXml?: string;
   responseXml?: string;
@@ -158,11 +160,22 @@ export function vouchersOnDateXml(company: string, isoDate: string, only?: { vou
 <NATIVEMETHOD>ConsigneeStateName</NATIVEMETHOD><NATIVEMETHOD>PlaceOfSupply</NATIVEMETHOD>
 <NATIVEMETHOD>PartyPincode</NATIVEMETHOD><NATIVEMETHOD>ConsigneePinCode</NATIVEMETHOD>
 <NATIVEMETHOD>CountryOfResidence</NATIVEMETHOD><NATIVEMETHOD>ConsigneeCountryName</NATIVEMETHOD>
-<NATIVEMETHOD>GSTRegistrationType</NATIVEMETHOD>
+<NATIVEMETHOD>GSTRegistrationType</NATIVEMETHOD><NATIVEMETHOD>AlterID</NATIVEMETHOD>
 <FILTER>MkVerifyDate</FILTER>
 </COLLECTION>
 <SYSTEM TYPE="Formulae" NAME="MkVerifyDate">(($$YearOfDate:$Date * 10000 + $$MonthOfDate:$Date * 100 + $$DayOfDate:$Date) = ${stamp})${extra}</SYSTEM>
 </TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>`;
+}
+
+/**
+ * The AlterID of one voucher block, only when the block is the voucher Tally's own reply named (`masterId`). Anything else is null, never 0 and never
+ * another voucher's. The read-back names AlterID since 25-Dec-2026: every filtered read makes Tally look through the whole year's vouchers (7.5 to 8 s
+ * on 4,592 of them), so asking for it here saves the ERP agent a third such look per push (`stampXml`, now only the fallback).
+ */
+export function alterIdOf(block: string, masterId: string | null | undefined): number | null {
+  if (!masterId || readTag(block, "MASTERID").trim() !== String(masterId).trim()) return null;
+  const a = readTag(block, "ALTERID").trim();
+  return /^\d{1,18}$/.test(a) && Number(a) > 0 ? Number(a) : null;
 }
 
 /** Diff what Tally stored against what we intended to send. */
@@ -703,6 +716,8 @@ async function safePushHeld(
       warnings: guard.warnings, differences: [], requestXml: xml, responseXml, pushResult: result };
   }
 
+  const alterId = alterIdOf(mine, result.lastVoucherId);
+
   /* A CANCEL IS VERIFIED BY THE STORED FLAG, NEVER BY THE RESPONSE.
      `ACTION="Alter"` carrying <ISCANCELLED>Yes</ISCANCELLED> returns altered=1
      and leaves the voucher ISCANCELLED=No — accepted and discarded (proved in
@@ -722,7 +737,7 @@ async function safePushHeld(
       errors: isCancelled ? [] : [
         `Tally reported the cancel as applied, but the voucher reads back ISCANCELLED="${fld(mine, "ISCANCELLED") || "(absent)"}". It is still a live posting and still in GSTR-1.`,
       ],
-      warnings: guard.warnings, differences: [], requestXml: xml, responseXml, pushResult: result,
+      alterId, warnings: guard.warnings, differences: [], requestXml: xml, responseXml, pushResult: result,
     };
   }
 
@@ -739,7 +754,7 @@ async function safePushHeld(
     stage: differences.length ? "verify" : "done",
     voucherId: result.lastVoucherId,
     errors: differences.length ? [`Stored voucher differs from what was sent in ${differences.length} place(s).`] : [],
-    warnings: guard.warnings,
+    alterId, warnings: guard.warnings,
     differences, requestXml: xml, responseXml, pushResult: result,
   };
 }
