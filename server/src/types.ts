@@ -41,6 +41,8 @@ export interface AlterIdSnapshot {
 
 export interface SyncResult {
   success: boolean;
+  /** Something read from Tally was not saved to the database. `success` is then false; Tally itself answered. */
+  saveFailed?: boolean;
   errors?: string[];
   error?: string;
   masters: { tallymessage: any[] };
@@ -59,6 +61,9 @@ export interface SyncResult {
 
 export interface MastersSyncResult {
   success: boolean;
+  /** Something read from Tally was not saved to the database. `success` is then false. */
+  saveFailed?: boolean;
+  error?: string;
   errors?: string[];
   data: { tallymessage: any[] };
   stats: {
@@ -74,6 +79,8 @@ export interface MastersSyncResult {
 
 export interface VouchersSyncResult {
   success: boolean;
+  /** Vouchers read from Tally were not all saved to the database. `success` is then false. */
+  saveFailed?: boolean;
   error?: string;
   errors?: string[];
   data: { tallymessage: any[] };

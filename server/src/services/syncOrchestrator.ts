@@ -176,6 +176,9 @@ export class SyncOrchestrator {
          web's dataset, so it rides on the masters history row's `changed`.
          0 until a write starts; undefined once one starts and cannot report. */
       let gstChanged: number | undefined = 0;
+      /* Audit 22-Dec item 1: anything read and not saved makes the pass unsuccessful. A failed READ is in `errors` only, as before. */
+      const notSaved: string[] = [];
+      const failedSave = (msg: string) => { notSaved.push(msg); errors.push(msg); console.error(`[MASTERS] ✗ ${msg}`); };
       /* The two writes touch different tables, so they run together. */
       await Promise.all([
         (async () => {
@@ -184,8 +187,7 @@ export class SyncOrchestrator {
             await this.supabase.syncPriceList(priceRows, company);
             console.log(`[MASTERS] ✓ Price list: ${priceRows.length} dated entries`);
           } catch (e: any) {
-            errors.push(`Price list: ${e?.message ?? e}`);
-            console.error(`[MASTERS] ✗ Price list: ${e?.message ?? e}`);
+            failedSave(`Price list: ${e?.message ?? e}`);
           }
         })(),
         (async () => {
@@ -195,8 +197,7 @@ export class SyncOrchestrator {
             gstChanged = await this.supabase.syncGstRates(gstRows, company);
             console.log(`[MASTERS] ✓ GST rates: ${gstRows.length} declared rates`);
           } catch (e: any) {
-            errors.push(`GST rates: ${e?.message ?? e}`);
-            console.error(`[MASTERS] ✗ GST rates: ${e?.message ?? e}`);
+            failedSave(`GST rates: ${e?.message ?? e}`);
           }
         })(),
       ]);
@@ -231,17 +232,18 @@ export class SyncOrchestrator {
       // finished is what let the web read a half-written dataset and show zero /
       // only the first day's data on a slow network. If the upload fails we mark
       // the whole masters sync unsuccessful so the caller doesn't report "done".
-      let uploadOk = true;
       try {
-        await this.supabase.syncMasters(mastersList, company, { changed: gstChanged });
+        const written = await this.supabase.syncMasters(mastersList, company, { changed: gstChanged });
+        for (const m of written?.errors ?? []) failedSave(m);
       } catch (e: any) {
-        uploadOk = false;
-        errors.push(`Supabase masters upload failed: ${e.message}`);
-        console.error(`[Supabase] Masters sync failed: ${e.message}`);
+        failedSave(`Supabase masters upload failed: ${e.message}`);
       }
+      const saveFailed = notSaved.length > 0;
 
       return {
-        success: uploadOk && (stocks.tallymessage.length > 0 || ledgers.tallymessage.length > 0),
+        success: !saveFailed && (stocks.tallymessage.length > 0 || ledgers.tallymessage.length > 0),
+        saveFailed,
+        error: saveFailed ? `Read from Tally but not all of it was saved: ${notSaved.join("; ")}`.slice(0, 500) : undefined,
         errors: errors.length > 0 ? errors : undefined,
         data: {
           tallymessage: mastersList,
@@ -494,14 +496,20 @@ export class SyncOrchestrator {
     // we returned before the upload finished — or while it was failing — the web
     // would read stale/partial data and show zero or just the first day. Awaiting
     // guarantees "done" means the rows are actually in Supabase.
-    let uploadOk = true;
+    /* `uploaded`: the write ran to its end (it decides which days the server pruned). `saveFailed`: something read was not saved, which also
+       covers lines that did not land without a throw. A refused prune is in `errors` as a warning and is neither (audit 22-Dec item 1). */
+    let uploaded = true;
+    let unsaved = 0;
     try {
-      await this.supabase.syncVouchers(allVouchers, company, meta);
+      const written = await this.supabase.syncVouchers(allVouchers, company, meta);
+      errors.push(...(written?.errors ?? []));
+      unsaved = written?.unsaved ?? 0;
     } catch (e: any) {
-      uploadOk = false;
+      uploaded = false;
       errors.push(`Supabase vouchers upload failed: ${e.message}`);
       console.error(`[Supabase] Vouchers sync failed: ${e.message}`);
     }
+    const saveFailed = !uploaded || unsaved > 0;
     if (strategy === "daily") {
       console.log(`[Supabase] Per-day prune over ${succeededDays.length} successfully-pulled day(s)`);
     } else if (!cleanPull) {
@@ -509,7 +517,9 @@ export class SyncOrchestrator {
     }
 
     return {
-      success: uploadOk && allVouchers.length > 0,
+      success: !saveFailed && allVouchers.length > 0,
+      saveFailed,
+      error: saveFailed ? `Read from Tally but not all of it was saved: ${errors.join("; ")}`.slice(0, 500) : undefined,
       errors: errors.length > 0 ? errors : undefined,
       data: { tallymessage: allVouchers },
       stats: {
@@ -524,8 +534,8 @@ export class SyncOrchestrator {
         // if it threw, the server never pruned these days server-side, so telling
         // the client to prune them locally would desync local vs. cloud. Client and
         // server pruning must always stay in lockstep.
-        succeededDays: strategy === "daily" && uploadOk ? succeededDays : undefined,
-        vouchersUploadOk: uploadOk,
+        succeededDays: strategy === "daily" && uploaded ? succeededDays : undefined,
+        vouchersUploadOk: !saveFailed,
         elapsedSeconds: parseFloat(elapsed),
       },
     };
@@ -615,10 +625,15 @@ export class SyncOrchestrator {
 
     const hasData = stats.stockItems > 0 || stats.ledgers > 0 || stats.vouchers > 0;
 
+    /* Read AND saved. With nothing read it stays "zero data", which the nightly run tries again; a failed save it does not (nightlySync.ts). */
+    const notSaved = [mastersResult, vouchersResult].filter((r) => r?.saveFailed).map((r) => r!.error);
+    const saveFailed = hasData && notSaved.length > 0;
+
     return {
-      success: hasData,
+      success: hasData && !saveFailed,
+      saveFailed,
       errors: allErrors.length > 0 ? allErrors : undefined,
-      error: !hasData ? "Tally returned zero data. Verify company name and date range." : undefined,
+      error: !hasData ? "Tally returned zero data. Verify company name and date range." : saveFailed ? notSaved.join(" | ").slice(0, 500) : undefined,
       masters: mastersResult?.data ?? { tallymessage: [] },
       transactions: vouchersResult?.data ?? { tallymessage: [] },
       stats,

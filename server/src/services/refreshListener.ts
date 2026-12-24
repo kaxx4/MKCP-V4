@@ -322,7 +322,7 @@ function subscribeForCompany(
         // Tally closed). Don't report that as success.
         if (result && result.success === false) {
           console.error(
-            `🌐 [WEB-SYNC] ✗ No data [${ids.join(", ")}]: ` +
+            `🌐 [WEB-SYNC] ✗ ${result.saveFailed ? "Not saved" : "No data"} [${ids.join(", ")}]: ` +
               `${result.error || "Tally returned zero rows — check the company name and that Tally is open"}`
           );
           await setStatus(ids, "error");

@@ -134,11 +134,20 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
 
       if (resp.ok) {
         const result: any = resp.json;
-        if (result && result.success === false) {
+        const verdict = nightVerdict(result);
+        if (verdict === "failed") {
           const msg = result.error || "Tally returned zero rows — check Tally is open";
           console.error(`🌙 [NIGHTLY] ✗ No data: ${msg}`);
           await logNightlyFailure(company, msg);
           return "failed";
+        } else if (verdict === "unsaved") {
+          /* Tally answered in full; the database did not take it all. Logged as a failure. Not read again tonight: the full-year pull is the
+             heaviest thing Tally is asked for, and it must not be asked more often than before (audit 22-Dec item 1). */
+          const msg = result.error || "Read from Tally but not all of it was saved";
+          console.error(`🌙 [NIGHTLY] ✗ Not saved: ${msg}`);
+          await logNightlyFailure(company, msg);
+          try { hooks.afterRun?.(); } catch (e: any) { console.warn(`🌙 [NIGHTLY] after-run hook failed: ${e?.message ?? e}`); }
+          return "unsaved";
         } else {
           const s = result?.stats;
           console.log(
@@ -198,7 +207,7 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
     inFlight = true;
     void fire().then((out) => {
       inFlight = false;
-      if (out === "done") { lastRunDate = key; return; }
+      if (closesTheNight(out)) { lastRunDate = key; return; }
       if (out === "busy") return;
       failures++;
       const wait = nightRetryWaitMs(failures);
@@ -223,8 +232,17 @@ export function startNightlySync(localPort: number, fallbackCompany: string, hoo
   }
 }
 
-/** What one nightly try came to: finished, held off by another sync (try again soon, not a failure), or failed. */
-export type NightOutcome = "done" | "busy" | "failed";
+/** What one nightly try came to: finished, held off by another sync (try again soon, not a failure), read but not saved, or failed. */
+export type NightOutcome = "done" | "busy" | "failed" | "unsaved";
+
+/** The sync route's answer, read for the night. */
+export function nightVerdict(result: { success?: boolean; saveFailed?: boolean } | null | undefined): "done" | "failed" | "unsaved" {
+  if (result?.saveFailed) return "unsaved";
+  return result && result.success === false ? "failed" : "done";
+}
+
+/** Whether this night is over: "failed" is tried again after a wait and "busy" at the next tick; the others are not. */
+export function closesTheNight(out: NightOutcome): boolean { return out === "done" || out === "unsaved"; }
 
 /** Tries one night may fail before it is given up until the next night (deep audit 6-Dec F5). */
 export const NIGHT_MAX_FAILURES = 3;

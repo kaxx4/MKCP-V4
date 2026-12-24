@@ -176,7 +176,11 @@ export function gstRateRow(
 const PRE_IMAGE_PARALLEL = 4;
 
 /** What one `syncVouchers` call did: the problems it met without throwing (a child-row failure, say), and how many vouchers it left alone. Empty errors: all landed. */
-export interface VoucherWriteOutcome { errors: string[]; skipped: number }
+export interface VoucherWriteOutcome {
+  errors: string[]; skipped: number;
+  /** How many of the vouchers handed in were NOT saved (their lines did not land). A warning in `errors` (a refused prune) is not one. */
+  unsaved?: number;
+}
 
 export class SupabaseSync {
   private client: SupabaseClient | null;
@@ -237,7 +241,7 @@ export class SupabaseSync {
    *   makes this row's `changed` unknown; omit `related` when nothing else was
    *   written.
    */
-  async syncMasters(messages: any[], company: string, related?: { changed?: number }): Promise<void> {
+  async syncMasters(messages: any[], company: string, related?: { changed?: number }): Promise<{ errors: string[] } | void> {
     if (!this.client) return;
     if (!messages || messages.length === 0) return;
 
@@ -325,6 +329,7 @@ export class SupabaseSync {
         ...(changed !== undefined ? { changed } : {}),
         deleted: 0,
       }, errors.length === 0 ? null : errors);
+      return { errors: [...errors] };   // a table that did not save does not throw (the others still save): the caller must hear of it
     } catch (e: any) {
       const msg = `[Supabase] Masters sync error: ${e.message}`;
       console.error(msg);
@@ -626,7 +631,7 @@ export class SupabaseSync {
         undefined,
         meta?.chunkCount
       );
-      return { errors: [...errors], skipped: 0 };
+      return { errors: [...errors], skipped: 0, unsaved: childFailed.size };
     } catch (e: any) {
       const msg = `[Supabase] Vouchers sync error: ${e.message}`;
       console.error(msg);

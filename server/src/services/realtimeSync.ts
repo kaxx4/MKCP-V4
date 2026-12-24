@@ -160,6 +160,8 @@ export class RealtimeSync {
   private starting = false;
   /** After a failed masters refresh, do not look again until this tick, so a broken upload is not retried every few seconds. */
   private mastersRetryTick = 0;
+  /** The master mark of a read that was not saved. The cursor stays behind it; a move past IT refreshes at once, the same one after `safetyMs`. */
+  private unsavedMasterMark: number | null = null;
   private status: RealtimeStatus = {
     running: false, company: null, cursor: null, ticks: 0,
     lastTickAt: null, lastChangeAt: null, vouchersApplied: 0,
@@ -400,25 +402,33 @@ export class RealtimeSync {
          masters check before it (about 0.12 s, plus a refresh when a master moved) only delayed the scan a person is waiting for; masters keep their
          own per-tick poll on the interval timer, and a nudge that names masters ("masters" or "both") still checks them. Timed mode is untouched. */
       const skipMasters = this.watched && source !== "timer" && asked.vouchers && !askedMasters;
-      const mastersMoved = !skipMasters && this.ticks >= this.mastersRetryTick
-        && await this.detector.mastersChangedSince(this.tallyUrl, this.company, this.cursor);
-      if (mastersMoved) {
-        console.log("[realtime] masters changed — refreshing");
+      const unsaved = this.unsavedMasterMark;
+      const mastersMoved = !skipMasters && (unsaved !== null || this.ticks >= this.mastersRetryTick)
+        && await this.detector.mastersChangedSince(this.tallyUrl, this.company, unsaved === null ? this.cursor : { ...this.cursor, masterId: unsaved });
+      const retryUnsaved = !skipMasters && !mastersMoved && unsaved !== null && this.ticks >= this.mastersRetryTick;
+      if (mastersMoved || retryUnsaved) {
+        console.log(retryUnsaved ? "[realtime] trying the unsaved masters again" : "[realtime] masters changed — refreshing");
         // Read the new mark BEFORE the refresh: a ledger edited during a multi-second refresh then stays above the cursor and is seen next time.
         const fresh = await this.detector.fetchCurrentAlterIds(this.tallyUrl, this.company);
         const result = await this.orchestrator.syncMastersOnly(this.company);
         if (result && result.success === false) {
-          // The refresh did not land (upload failed or the read came back empty). Keep the old mark so it is tried again, a minute from now.
-          this.mastersRetryTick = this.ticks + Math.ceil(60_000 / Math.max(1, this.opts.tickMs));
+          /* The refresh did not land. Keep the old mark so it is tried again: a minute from now when the read came back empty, and only after
+             the 30-minute safety interval when Tally answered but the database did not take it (a full masters read each time). */
+          this.unsavedMasterMark = result.saveFailed ? fresh.masterId : null;
+          this.mastersRetryTick = this.ticks + Math.ceil((result.saveFailed ? this.opts.safetyMs : 60_000) / Math.max(1, this.opts.tickMs));
           this.status.lastError = `masters refresh failed: ${(result.errors ?? ["no data"]).join("; ")}`.slice(0, 300);
           console.warn(`[realtime] ${this.status.lastError} — will retry`);
         } else {
+          this.unsavedMasterMark = null;
           this.cursor = { ...this.cursor, masterId: fresh.masterId };
         }
         this.status.lastChangeAt = new Date().toISOString();
-        // A new party or item usually comes with vouchers: look at them now and stay on the fast rate (timed mode; in watched mode the voucher counter says so itself).
-        this.idleVoucherChecks = 0;
-        this.nextVoucherTick = this.ticks;
+        /* A new party or item usually comes with vouchers: look at them now and stay on the fast rate (timed mode; in watched mode the voucher
+           counter says so itself). A retry is not news, so it asks for no voucher scan. */
+        if (!retryUnsaved) {
+          this.idleVoucherChecks = 0;
+          this.nextVoucherTick = this.ticks;
+        }
       }
 
       const voucherDue = this.watched ? asked.vouchers || safetyVouchers : this.ticks >= this.nextVoucherTick;
