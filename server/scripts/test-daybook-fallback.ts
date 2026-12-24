@@ -95,6 +95,24 @@ const cases: Array<[string, () => Promise<void>]> = [
     assert.equal(r.source, "collection");
     assert.deepEqual(guidsOf(r), ["g1", "g4"]);
   }],
+  ["(g) once the Collection has worked for a company, an empty PAST day is not asked a second time, and is still not authoritative", async () => {
+    const { orch, calls } = makeOrchestrator([{ reply: response([["g1", DAY]]) }, { reply: response([]) }]);
+    await orch._fetchVoucherChunk("CO", DAY, DAY, "d", 1000);
+    const r = await orch._fetchVoucherChunk("CO", "20261004", "20261004", "Sunday", 1000);
+    assert.equal(calls.length, 2);
+    assert.equal(r.source, "daybook");
+    assert.deepEqual(guidsOf(r), []);
+  }],
+  ["(h) the same empty answer for TODAY, or for another company, still asks the Day Book", async () => {
+    const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10).replace(/-/g, "");
+    const { orch, calls } = makeOrchestrator([
+      { reply: response([["g1", DAY]]) }, { reply: response([]) }, { reply: response([["t1", today]]) }, { reply: response([]) }, { reply: response([]) },
+    ]);
+    await orch._fetchVoucherChunk("CO", DAY, DAY, "d", 1000);
+    assert.deepEqual(guidsOf(await orch._fetchVoucherChunk("CO", today, today, "today", 1000)), ["t1"]);
+    await orch._fetchVoucherChunk("OTHER CO", DAY, DAY, "d", 1000);
+    assert.equal(calls.length, 5);
+  }],
 ];
 
 async function main() {

@@ -15,7 +15,8 @@ import { ChangeWatcher, changeWatcherOn } from "./services/changeWatcher.js";
 import { setBeatCounterSource } from "./services/agentBeat.js";
 import { pushMirrorOn, setPushMirror, pushMirrorDrain } from "./services/pushMirror.js";
 import { DeletionChecker, deletionCheckMode, realDeletionDeps, runDeletionCheck } from "./services/deletionCheck.js";
-import { readCounters } from "./services/statusRoutine.js";
+import { readAlterId, readCounters } from "./services/statusRoutine.js";
+import { changedSinceCheaply } from "./services/changedCatchUp.js";
 import { startPushAgent, stopPushAgent, getPushAgentStatus, drainNow, getAgentClient } from "./services/pushAgent.js";
 import { beginTallyWork, endTallyWork, isTallyBusy, isPushHeld, runAsBackground } from "./services/tallyBusy.js";
 /** A pull sync or a push holds Tally: a READ route answers "busy" instead of waiting its turn (push routes still queue). */
@@ -379,7 +380,8 @@ app.post("/api/tally/changed-vouchers", syncGuard, async (req, res) => {
   res.setTimeout(0); // No server socket timeout: a finite ceiling destroys the socket mid-sync → res.on("close") → ac.abort() → truncated upload. Per-chunk (orchestrator) + client (postTallySync 2h / browser) timeouts bound it.
 
   try {
-    const converted = await orchestrator.syncChangedVouchers(company, since, ac.signal);
+    const { converted, asked } = await changedSinceCheaply(since, () => readAlterId(TALLY, company), () => orchestrator.syncChangedVouchers(company, since, ac.signal));
+    if (!asked) console.log(`[CHANGED] Tally's voucher counter has not moved past ${since}: the long read is not needed`);
     if (!res.writableEnded) {
       res.json({ success: true, data: converted, stats: { vouchers: converted.tallymessage.length, sinceAlterId: since } });
     }
@@ -447,9 +449,10 @@ app.post("/api/supabase/sync", async (req: express.Request, res: express.Respons
       })),
     ];
 
+    const notSaved: string[] = [];   // a table that did not save does not throw: the caller must hear of it (audit 22-Dec item 1)
     // Sync masters
     if (masterMessages.length > 0) {
-      await supabaseSync.syncMasters(masterMessages, company);
+      notSaved.push(...((await supabaseSync.syncMasters(masterMessages, company))?.errors ?? []));
     }
 
     // Vouchers: only if the caller explicitly sent a non-empty array (see
@@ -487,9 +490,14 @@ app.post("/api/supabase/sync", async (req: express.Request, res: express.Respons
           })),
       }));
       voucherCount = voucherMessages.length;
-      await supabaseSync.syncVouchers(voucherMessages, company);
+      const written = await supabaseSync.syncVouchers(voucherMessages, company);
+      if (written?.unsaved) notSaved.push(...written.errors);
     }
 
+    if (notSaved.length > 0) {
+      console.error(`[Supabase] Manual sync: not all of it was saved: ${notSaved.join("; ")}`);
+      return res.status(500).json({ success: false, error: `Not all of it was saved: ${notSaved.join("; ")}`.slice(0, 500) });
+    }
     console.log(`[Supabase] Manual sync completed successfully`);
     res.json({
       success: true,

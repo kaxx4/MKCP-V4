@@ -26,6 +26,8 @@ Read this first when you resume, here or in a cloud session. The owner's plannin
 
 1. **One look at Tally fewer per ERP push.** safePush's read-back names AlterID, so the agent no longer sends the separate `MkStamp` read (about 7.5 to 8 s on the live books) unless the read-back gave none. Offline proof: `server/scripts/test-readback-alterid.ts`. Not yet seen on a real Tally: run one Contra through `rigs/erp-queue-dummy.ts` and check that `result.alter_id` is filled and the log shows no `MkStamp`.
 
+2. **Two long reads Tally is no longer asked for.** The office app's "what changed" read asks the voucher counter first (`services/changedCatchUp.ts`), and an empty past day is not asked a second time through the Day Book. Offline proof: `test-changed-catchup.ts`, `test-daybook-fallback.ts` (g, h). Not yet seen on a real Tally.
+
 ## Audit, 22-Dec-2026
 
 Read-only audit of 22-Dec-2026. The owner asked for these to be logged, not fixed yet ("log it to their codebases"). "Checked" means read in the code or seen live; "to confirm" means a reviewer read it and nobody has re-checked. Delete an item in the same commit as its fix.

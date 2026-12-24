@@ -13,6 +13,7 @@ import { PARALLEL_MASTERS, SEQUENTIAL_MASTERS, TRANSACTION_COLLECTIONS } from ".
 import type { ChangeDetector } from "./changeDetector.js";
 import { SupabaseSync } from "./supabaseSync.js";
 import { buildPrints, daysToRead } from "./dayFingerprint.js";
+import { indiaDateOf } from "./voucherSeries.js";
 import { fetchPriceList } from "./tallyPriceList.js";
 import { fetchGstRates } from "./tallyGstRates.js";
 
@@ -40,6 +41,8 @@ export class SyncOrchestrator {
   private supabase = new SupabaseSync();
   // Test seam (#111): the Tally post. Defaults to the real function; behaviour-neutral.
   private post: typeof tallyPostWithRetry = tallyPostWithRetry;
+  /** Companies whose Collection read has returned vouchers since this program started: there, an empty answer means an empty day, not "unsupported". */
+  private collectionWorks = new Set<string>();
 
   constructor(
     private tallyUrl: string,
@@ -719,8 +722,16 @@ export class SyncOrchestrator {
       const result = await this.post(this.tallyUrl, collectionXml, timeoutMs, false, 1, signal);
       const converted = convertVouchers(result);
       if (converted.tallymessage.length > 0) {
+        this.collectionWorks.add(company);
         console.log(`[DAYBOOK] Collection: ${converted.tallymessage.length} vouchers for ${label}`);
         return { converted, source: "collection" };
+      }
+      /* A Sunday or a holiday (25-Dec-2026): the Collection works for this company and the days are over, so the Day Book, which ignores the dates asked
+         for, has nothing to add; every such day cost Tally a second read each night. The answer is still NOT authoritative ("daybook"), so the
+         day is never pruned on it, as before. Today is still asked twice. */
+      if (this.collectionWorks.has(company) && to.replace(/\D/g, "") < indiaDateOf().replace(/-/g, "")) {
+        console.log(`[DAYBOOK] Collection returned 0 for ${label}: an empty day, not asked again`);
+        return { converted, source: "daybook" };
       }
       // Collection returned 0 — could be genuinely empty or unsupported. Fall through to Day Book.
       console.log(`[DAYBOOK] Collection returned 0 for ${label} — trying Day Book fallback`);
