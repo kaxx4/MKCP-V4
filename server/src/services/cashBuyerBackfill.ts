@@ -48,6 +48,7 @@
  * (local hour, default 19 — after the 18:00 price/GST pull, away from the 10am
  * money and noon invoice rush), CASH_BUYER_BACKFILL_MAX_DAYS (per run, default 30).
  */
+import { readAllPages } from "./readAllPages.js";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tallyPost } from "../tally.js";
@@ -245,6 +246,16 @@ export function backfillDue(now: Date, state: BackfillState, hour: number): bool
 let started = false;
 let running = false;
 
+/** Every Cash sale of this year still without a buyer. In pages: the database answers 1,000 at most, and days past that were never seen. */
+export async function readBuyerlessCashSales(sb: any, company: string, since: string): Promise<any[]> {
+  return readAllPages((from, to) => sb.from("tally_vouchers")
+    .select("guid, date")
+    .eq("company", company).ilike("party_ledger_name", "cash").ilike("voucher_type", "sales")
+    .gte("date", since).is("buyer_name", null)
+    .order("guid", { ascending: true })
+    .range(from, to));
+}
+
 export function startCashBuyerBackfill(tallyUrl: string, fallbackCompany: string): void {
   if (started) return;
   /* OPT-IN (1-Oct-2026): this job reads the OFFICE Tally on its own schedule,
@@ -284,21 +295,18 @@ export function startCashBuyerBackfill(tallyUrl: string, fallbackCompany: string
       return;
     }
 
-    const { data: rows, error } = await sb.from("tally_vouchers")
-      .select("guid, date")
-      .eq("company", company).ilike("party_ledger_name", "cash").ilike("voucher_type", "sales")
-      .gte("date", `${fyStartYmd().slice(0, 4)}-04-01`).is("buyer_name", null)
-      .limit(5000);
-    if (error) { console.warn(`🧾 [CASH-BUYER] mirror read failed — will retry next tick: ${error.message}`); return; }
+    let rows: any[];
+    try { rows = await readBuyerlessCashSales(sb, company, `${fyStartYmd().slice(0, 4)}-04-01`); }
+    catch (e: any) { console.warn(`🧾 [CASH-BUYER] mirror read failed — will retry next tick: ${e?.message ?? e}`); return; }
 
-    const pending = groupPendingByDay(rows ?? []);
+    const pending = groupPendingByDay(rows);
     const days = selectDays(pending, { done: state.done, fyStart: fyStartYmd(), today: todayYmd(), maxDays });
     if (days.length === 0) {
       state = { ...state, lastRunDate: localDay(now) };
       saveBackfillState(state);
       return;   // nothing pending — silent, it is the normal state once caught up
     }
-    console.log(`🧾 [CASH-BUYER] ${rows?.length ?? 0} buyer-less Cash sale(s) over ${pending.size} day(s); reading ${days.length} day(s) for ${company}`);
+    console.log(`🧾 [CASH-BUYER] ${rows.length} buyer-less Cash sale(s) over ${pending.size} day(s); reading ${days.length} day(s) for ${company}`);
 
     const result = await backfillDays(days, pending, {
       fetchDay: (day) => withTally(tallyUrl, `cash-buyer ${day}`, () => tallyPost(tallyUrl, cashBuyerDayRequest(company, day), TIMEOUT_MS)),

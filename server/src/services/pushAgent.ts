@@ -18,6 +18,7 @@
 // Connects with the service-role key (server-side only — never bundled into any renderer)
 // so RLS does not block claims.
 
+import { readAllPages } from "./readAllPages.js";
 import { withReadBackMismatch, mayReconcileFromMirror } from "./pushVerdict.js";
 import os from "os";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
@@ -178,6 +179,16 @@ async function writePushLog(job: PushJob, status: "succeeded" | "failed", result
   } catch (e: any) {
     console.warn(`[pushAgent] push_sync_log write failed: ${e.message}`);
     // Non-fatal — push_queue row is the source of truth.
+  }
+}
+
+/** Every mirror voucher whose `column` is one of `values`; empty when the mirror could not be read in full. */
+export async function mirrorRowsIn(sb: any, cols: string, column: string, values: string[]): Promise<any[]> {
+  try {
+    return await readAllPages((from, to) => sb.from("tally_vouchers").select(cols).in(column, values).order("guid", { ascending: true }).range(from, to));
+  } catch (e: any) {
+    console.error(`[pushAgent] reconcile: ${e?.message ?? e}`);
+    return [];
   }
 }
 
@@ -493,18 +504,17 @@ async function reconcile(): Promise<void> {
     (r) => r.payload?.voucherNumber && r.payload.reference !== r.idempotency_key,
   );
 
+  /* In pages (audit 22-Dec item 2): a number like "1" is on many vouchers, and a match cut off at 1,000 would look like "not in the books".
+     A read that fails matches nothing, as before. */
   const [byRef, byNumber] = await Promise.all([
-    client.from("tally_vouchers").select("guid, reference").in("reference", keys),
+    mirrorRowsIn(client, "guid, reference", "reference", keys),
     numbered.length
-      ? client
-          .from("tally_vouchers")
-          .select("guid, voucher_number, voucher_type, party_ledger_name, is_cancelled")
-          .in("voucher_number", numbered.map((r) => r.payload!.voucherNumber!))
-      : Promise.resolve({ data: [] as never[] }),
+      ? mirrorRowsIn(client, "guid, voucher_number, voucher_type, party_ledger_name, is_cancelled", "voucher_number", numbered.map((r) => r.payload!.voucherNumber!))
+      : Promise.resolve([] as any[]),
   ]);
 
   const mirrorMap = new Map<string, string>(); // idempotency_key → guid
-  for (const m of (byRef.data ?? []) as Array<{ guid: string; reference: string }>) {
+  for (const m of byRef as Array<{ guid: string; reference: string }>) {
     if (m.reference) mirrorMap.set(m.reference, m.guid);
   }
 
@@ -515,7 +525,7 @@ async function reconcile(): Promise<void> {
   const docMap = new Map<string, string>(); // `${type}|${number}|${party}` → guid
   const docKey = (t: string, n: string, p: string) =>
     `${t.trim().toUpperCase()}|${n.trim().toUpperCase()}|${p.trim().toUpperCase()}`;
-  for (const m of (byNumber.data ?? []) as Array<{
+  for (const m of byNumber as Array<{
     guid: string; voucher_number: string | null; voucher_type: string | null;
     party_ledger_name: string | null; is_cancelled: boolean | null;
   }>) {

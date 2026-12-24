@@ -107,6 +107,7 @@ async function countFromSupabase(company: string, from: string, to: string) {
       .eq("company", company)
       .gte("date", from)
       .lte("date", to)
+      .order("guid", { ascending: true })   // unique: without an order, pages can skip or repeat rows
       .range(offset, offset + PAGE - 1);
     if (error) throw new Error(`Supabase read failed: ${error.message}`);
     if (!data?.length) break;

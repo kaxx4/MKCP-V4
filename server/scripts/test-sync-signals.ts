@@ -160,8 +160,9 @@ async function main(): Promise<void> {
   {
     const db = fakeDb({ seed: [held(G(1), 10), held(G(2), 11, "Payment")], failOrphanRead: true });
     await run(db, [message(G(1), 10)], { pruneDays: ["20261204"] });
-    ok("the orphans could not be read first: the prune still runs, but nothing is announced (the web reloads, as before)",
-      !db.tables.tally_vouchers.some((r) => r.guid === G(2)) && signals(db).length === 0 && logs.some((l) => /pruned but the mirror could not say which/.test(l)), logs.filter((l) => /mirror signals/.test(l)).join(" | "));
+    /* Changed with audit 22-Dec item 2: a read that cannot be finished means nothing is pruned (before, the prune still ran). */
+    ok("the orphans could not be read first: nothing is pruned and nothing is announced (the next sync of the day does it)",
+      db.tables.tally_vouchers.some((r) => r.guid === G(2)) && signals(db).length === 0 && !db.seq.includes("rpc delete_voucher_orphans_for_days") && logs.some((l) => /were not pruned/.test(l)), logs.filter((l) => /pruned/.test(l)).join(" | "));
   }
   {
     /* A pass with nothing to prune emits no delete and does no extra work. */

@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { readAllPages } from "./readAllPages.js";
 import { stagingRow, writePull, applyAccepted } from "./pricePullStaging.js";
 import type { PriceListEntry } from "./tallyPriceList.js";
 import { recordPricePull } from "./priceChangeLog.js";
@@ -548,14 +549,19 @@ export class SupabaseSync {
       let deleted = 0;
       let guardRefusals = 0; // #117: prunes the mass-deletion guard refused this run; surfaced in the summary
       let prunedForSignal: any[] | null | undefined; // per-day prune: the orphans read before it, announced once their removal is confirmed (below)
-      if (meta?.pruneDays?.length) {
+      /* H-2: which vouchers the prune is about to remove, read first; listed as deleted only if the prune removed exactly them. When they
+         cannot all be read, nothing is pruned: the next sync of these days does it (audit 22-Dec item 2). */
+      const orphans = meta?.pruneDays?.length ? await this.dayOrphans(company, meta.pruneDays, voucherGuids) : null;
+      if (orphans === "unread") {
+        const msg = `The mirror could not be read in full, so these ${meta!.pruneDays!.length} day(s) were not pruned; nothing was removed.`;
+        console.warn(`[Supabase] ⚠ ${msg}`);
+        errors.push(msg);
+      } else if (meta?.pruneDays?.length) {
         // Per-day prune: each successfully-pulled day is authoritative for itself,
         // so deletions (incl. old Delivery Notes) clear even if other days failed.
         // Empty days are pruned too (their stale rows have no matching pulled GUID) —
         // UNLESS the mass-deletion guard (migration 026) refuses a wide, mostly-
         // empty batch; see deleteVoucherOrphansForDays below.
-        /* H-2: which vouchers the prune is about to remove, read first; listed as deleted only if the prune removed exactly them. */
-        const orphans = await this.dayOrphans(company, meta.pruneDays, voucherGuids);
         const r = await this.deleteVoucherOrphansForDays(company, meta.pruneDays, Array.from(voucherGuids));
         deleted = r.deleted;
         if (orphans && !r.guardTripped && r.deleted > 0 && r.deleted === orphans.length) {
@@ -775,28 +781,18 @@ export class SupabaseSync {
     orderBy: string[],
   ): Promise<Map<string, Record<string, unknown>> | null> {
     if (!this.client) return null;
-    const held = new Map<string, Record<string, unknown>>();
-    const PAGE = 1000;
     try {
-      for (let from = 0; ; from += PAGE) {
-        const { data, error } = await this.withRetry(`select prior ${table}`, async () => {
-          let q = this.client!.from(table).select(columns).eq("company", company);
-          // A total order, or range paging can skip or repeat rows.
-          for (const c of orderBy) q = q.order(c);
-          const res = await q.range(from, from + PAGE - 1);
-          if (res.error && this.isTransient(res.error)) throw res.error;
-          return res;
-        });
-        if (error) {
-          console.warn(`[Supabase] pre-image for ${table} failed (${error.message}) — changed unknown`);
-          return null;
-        }
-        const page = (data ?? []) as unknown as Record<string, unknown>[];
-        for (const row of page) held.set(keyOf(row), row);
-        if (page.length < PAGE) return held;
-      }
+      const rows = await readAllPages<Record<string, unknown>>((from, to) => this.withRetry(`select prior ${table}`, async () => {
+        let q = this.client!.from(table).select(columns).eq("company", company);
+        // A total order, or range paging can skip or repeat rows.
+        for (const c of orderBy) q = q.order(c);
+        const res = await q.range(from, to);
+        if (res.error && this.isTransient(res.error)) throw res.error;
+        return res;
+      }));
+      return new Map(rows.map((row) => [keyOf(row), row] as const));
     } catch (e: any) {
-      console.warn(`[Supabase] pre-image for ${table} threw (${e?.message || e}) — changed unknown`);
+      console.warn(`[Supabase] pre-image for ${table} failed (${e?.message || e}) — changed unknown`);
       return null;
     }
   }
@@ -1138,28 +1134,22 @@ export class SupabaseSync {
 
   async mirrorDayRows(company: string, fromYmd: string, toYmd: string): Promise<Array<{ guid: unknown; date: unknown; alterId: unknown }> | null> {
     if (!this.client) return null;
-    const PAGE = 1000;
-    const out: Array<{ guid: unknown; date: unknown; alterId: unknown }> = [];
     try {
-      for (let from = 0; ; from += PAGE) {
-        const { data, error } = await this.withRetry("select mirror day fingerprint", async () => {
-          const res = await this.client!
-            .from("tally_vouchers")
-            .select("guid, date, alter_id")
-            .eq("company", company)
-            .gte("date", toIsoDate(fromYmd))
-            .lte("date", toIsoDate(toYmd))
-            .order("guid", { ascending: true })
-            .range(from, from + PAGE - 1);
-          if (res.error && this.isTransient(res.error)) throw res.error;
-          return res;
-        });
-        if (error) { console.warn(`[Supabase] selective sync: mirror read failed (${error.message}) — reading every day`); return null; }
-        for (const r of data ?? []) out.push({ guid: (r as any).guid, date: (r as any).date, alterId: (r as any).alter_id });
-        if (!data || data.length < PAGE) return out;
-      }
+      const rows = await readAllPages<any>((from, to) => this.withRetry("select mirror day fingerprint", async () => {
+        const res = await this.client!
+          .from("tally_vouchers")
+          .select("guid, date, alter_id")
+          .eq("company", company)
+          .gte("date", toIsoDate(fromYmd))
+          .lte("date", toIsoDate(toYmd))
+          .order("guid", { ascending: true })
+          .range(from, to);
+        if (res.error && this.isTransient(res.error)) throw res.error;
+        return res;
+      }));
+      return rows.map((r) => ({ guid: r.guid, date: r.date, alterId: r.alter_id }));
     } catch (e: any) {
-      console.warn(`[Supabase] selective sync: mirror read threw (${e?.message || e}) — reading every day`);
+      console.warn(`[Supabase] selective sync: mirror read failed (${e?.message || e}) — reading every day`);
       return null;
     }
   }
@@ -1299,24 +1289,30 @@ export class SupabaseSync {
     }
   }
 
-  /** The mirror rows on these days (YYYYMMDD) that the pull did not bring back: what the per-day prune will remove. Null when it
-   *  cannot tell, or when there are more than EVENT_CEILING (then nothing is listed rather than a part). */
-  private async dayOrphans(company: string, days: string[], pulled: Set<string>): Promise<any[] | null> {
+  /** The mirror rows on these days (YYYYMMDD) that the pull did not bring back: what the per-day prune will remove. Every page is read
+   *  (audit 22-Dec item 2). Null when there are more than EVENT_CEILING (nothing is listed rather than a part); "unread" when any page
+   *  failed, and the caller then does not prune. */
+  private async dayOrphans(company: string, days: string[], pulled: Set<string>): Promise<any[] | null | "unread"> {
     if (!this.client) return null;
     const iso = (days || []).filter((d) => /^\d{8}$/.test(d)).map((d) => toIsoDate(d));
     if (iso.length === 0) return [];
     try {
-      const { data, error } = await this.client
-        .from("tally_vouchers")
-        .select("guid, voucher_type, voucher_number, date, party_ledger_name, ledger_entries, alter_id")
-        .eq("company", company)
-        .in("date", iso)
-        .limit(5000);
-      if (error) return null;
-      const gone = (data ?? []).filter((r: any) => !pulled.has(String(r.guid)));
+      const data = await readAllPages<any>((from, to) => this.withRetry("select rows a prune would remove", async () => {
+        const res = await this.client!
+          .from("tally_vouchers")
+          .select("guid, voucher_type, voucher_number, date, party_ledger_name, ledger_entries, alter_id")
+          .eq("company", company)
+          .in("date", iso)
+          .order("guid", { ascending: true })
+          .range(from, to);
+        if (res.error && this.isTransient(res.error)) throw res.error;
+        return res;
+      }));
+      const gone = data.filter((r: any) => !pulled.has(String(r.guid)));
       return gone.length > EVENT_CEILING ? null : gone;
-    } catch {
-      return null;
+    } catch (e: any) {
+      console.warn(`[Supabase] the rows a prune would remove could not all be read (${e?.message || e})`);
+      return "unread";
     }
   }
 
@@ -2046,20 +2042,18 @@ export class SupabaseSync {
   private async priorPriceRows(company: string): Promise<Array<Record<string, unknown>> | null> {
     if (!this.client) return null;
     try {
-      const { data, error, count } = await this.withRetry("select prior tally_price_list", async () => {
+      let count: number | null = null;
+      const rows = await readAllPages<Record<string, unknown>>((from, to) => this.withRetry("select prior tally_price_list", async () => {
         const res = await this.client!
           .from("tally_price_list")
           .select("company,item_name,price_level,price_level_raw,effective_from,rate,unit,discount_pct", { count: "exact" })
           .eq("company", company)
-          .range(0, 19_999);
+          .order("item_name").order("price_level").order("effective_from")
+          .range(from, to);
         if (res.error && this.isTransient(res.error)) throw res.error;
+        count = res.count;
         return res;
-      });
-      if (error) {
-        console.warn(`[Supabase] price-list pre-image failed (${error.message}) — writing every row`);
-        return null;
-      }
-      const rows = (data ?? []) as unknown as Array<Record<string, unknown>>;
+      }));
       if (typeof count !== "number" || rows.length < count) {
         console.warn(`[Supabase] price-list pre-image was cut short (${rows.length} of ${count ?? "?"}) — writing every row`);
         return null;
